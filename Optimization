@@ -1,0 +1,2319 @@
+/*==============================================================*/
+/* TERRITORY OPTIMISATION - V18 (DATA STEP EDITION)             */
+/*                                                              */
+/*   source : ACCOUNT_DATAPREP_V8 / AE_DATAPREP_V8              */
+/*   output : OPT_ACCOUNT_VERSIONS_V18, OPT_AE_VERSIONS_V18,    */
+/*            OPT_KPI_SUMMARY_V18                               */
+/*                                                              */
+/*   SEGMENTS (account type = AE type, pairs never cross)       */
+/*     EX   = existing          PS   = prospect                 */
+/*     F5EX = F500 existing     F5PS = F500 prospect            */
+/*                                                              */
+/*   ACCOUNT TABLE - THREE AE BLOCKS                            */
+/*     ORIGINAL_AE_*  : who held it in the source (from prep)   */
+/*     CURRENT_AE_*   : baseline AE after cleaning (from prep)  */
+/*     OPTIMISED_AE_* : solver's AE - blank at V0, filled V1+   */
+/*     V0 mismatch flags and revenue are measured on the        */
+/*     CURRENT AE ; no current AE = unassigned, 0 revenue       */
+/*                                                              */
+/*   RULES                                                      */
+/*     - baseline AE = CURRENT_AE_ID from the V8 prep           */
+/*     - base AE (has baseline accounts) : eligible pair =      */
+/*       same segment AND (same GEO1 OR its own account)        */
+/*     - pool AE (0 baseline accounts - new AE, or current AE   */
+/*       with no accounts) : same segment AND GEO0+GEO1+GEO2    */
+/*     - a used pool AE meets every active constraint ; an      */
+/*       unused pool AE is exempt                               */
+/*     - goal = potential revenue - penalties ; KPIs never      */
+/*       include penalties                                      */
+/*                                                              */
+/*   TABLES                                                     */
+/*     - every version row holds ONLY its own numbers           */
+/*     - AE table : every AE in the prep, every version         */
+/*     - KPI table : 5 rows per version (EXISTING / PROSPECT /  */
+/*       F500 EXISTING / F500 PROSPECT / ALL), 48 labelled KPIs */
+/*     - movement : MOV_STAYED MOV_MOVED MOV_LOST MOV_ADDED     */
+/*       MOV_STILL_UNASSIGNED  (sum = TOTAL_ACCOUNTS)           */
+/*     - one plain-English CONSTRAINT_SUMMARY per segment row   */
+/*                                                              */
+/*   run order : Step 0, Part 2 once                            */
+/*               then per scenario: Part 3, 4, 5, 6, 7          */
+/*==============================================================*/
+
+options obs=max replace nosyntaxcheck validvarname=any;
+%let syscc=0;
+
+
+/*==============================================================*/
+/* STEP 0 - LOAD THE V8 PREPPED DATA                            */
+/*==============================================================*/
+
+%if %sysfunc(sessfound(casauto)) = 0 %then %do;
+    cas casauto sessopts=(caslib="GCS Operations - Public (DNFS)"
+                          timeout=1800 locale="en_US");
+%end;
+
+libname GCS cas sessref=casauto
+    caslib="GCS Operations - Public (DNFS)" datalimit=all;
+
+%let TABLE_SUFFIX = V18;
+
+
+/* 0.0 LOAD THE V8 PREP FROM .sashdat IF NOT IN MEMORY */
+proc cas;
+    session casauto;
+    do t over {"ACCOUNT_DATAPREP_V8", "AE_DATAPREP_V8"};
+        table.tableExists result=r /
+            caslib="GCS Operations - Public (DNFS)" name=t;
+        if r.exists = 0 then do;
+            table.loadTable status=s /
+                caslib="GCS Operations - Public (DNFS)" path=t || ".sashdat"
+                casOut={caslib="GCS Operations - Public (DNFS)" name=t promote=true};
+            if s.severity > 0 then print "ERROR: could not load " || t;
+            else print "NOTE: loaded " || t;
+        end;
+        else print "NOTE: " || t || " already in memory";
+    end;
+quit;
+
+
+/* 0.1 ACCOUNTS - every V8 column kept                          */
+/*     GEO / sub-industry renamed ACCOUNT_ so they never clash  */
+/*     with the AE columns                                      */
+data work.ACCOUNT_CLEAN;
+    length RESUP_KEY 8 SEGMENT $16 SEG $4 SEGN 8 ORIGINAL_AE_FATE $24
+           CURRENT_AE_ID ORIGINAL_AE_ID $32;
+    set GCS.ACCOUNT_DATAPREP_V8(rename=(GEO0=ACCOUNT_GEO0 GEO1=ACCOUNT_GEO1
+                                       GEO2=ACCOUNT_GEO2 SUB_INDUSTRY=ACCOUNT_SUBIND));
+
+    RESUP_KEY = account_id;
+
+    select (upcase(strip(ACC_TYPE)));
+        when ("EXISTING")      do; SEGMENT = "EXISTING";      SEG = "EX";   SEGN = 1; end;
+        when ("PROSPECT")      do; SEGMENT = "PROSPECT";      SEG = "PS";   SEGN = 2; end;
+        when ("F500 EXISTING") do; SEGMENT = "F500 EXISTING"; SEG = "F5EX"; SEGN = 3; end;
+        when ("F500 PROSPECT") do; SEGMENT = "F500 PROSPECT"; SEG = "F5PS"; SEGN = 4; end;
+        otherwise;
+    end;
+
+    /* what happened to the original AE in the prep */
+    select (AE_STATUS);
+        when ("KEPT")          ORIGINAL_AE_FATE = "KEPT";
+        when ("TYPE MISMATCH") ORIGINAL_AE_FATE = "MISMATCH BLANKED";
+        when ("F500 MISMATCH") ORIGINAL_AE_FATE = "F500 MISMATCH BLANKED";
+        when ("REMOVED IN CLEANING") do;
+            if index(AE_BLANK_REASON, "LEFT COMPANY") > 0
+                then ORIGINAL_AE_FATE = "LEFT COMPANY";
+            else ORIGINAL_AE_FATE = "REMOVED IN PREP";
+        end;
+        when ("BLANK IN SOURCE") ORIGINAL_AE_FATE = "NO ORIGINAL AE";
+        when ("NOT IN AE FILE")  ORIGINAL_AE_FATE = "NOT IN AE FILE";
+        otherwise                ORIGINAL_AE_FATE = "";
+    end;
+run;
+
+
+/* 0.2 AEs - every V8 column kept, key = AE_EMPLOYEE_ID (text)  */
+data work.AE_CLEAN;
+    length AE_EMPLOYEE_ID $32 SEGMENT $16 SEG $4 SEGN 8
+           SUP_CNT_TYPE 8 NEW_AE_FLAG 8 _T $24;
+    set GCS.AE_DATAPREP_V8(rename=(employee_id=AE_EMPLOYEE_ID employee_name=AE_NAME
+                                  GEO0=AE_GEO0 GEO1=AE_GEO1 GEO2=AE_GEO2
+                                  SUB_INDUSTRY=AE_SUBIND));
+
+    _T = upcase(strip(tranwrd(AE_TYPE, "NEW AE - ", "")));
+    select (_T);
+        when ("EXISTING")      do; SEGMENT = "EXISTING";      SEG = "EX";   SEGN = 1; end;
+        when ("PROSPECT")      do; SEGMENT = "PROSPECT";      SEG = "PS";   SEGN = 2; end;
+        when ("F500 EXISTING") do; SEGMENT = "F500 EXISTING"; SEG = "F5EX"; SEGN = 3; end;
+        when ("F500 PROSPECT") do; SEGMENT = "F500 PROSPECT"; SEG = "F5PS"; SEGN = 4; end;
+        otherwise;
+    end;
+
+    if SEG in ("EX", "F5EX")      then SUP_CNT_TYPE = coalesce(sup_existing_cnt, 0);
+    else if SEG in ("PS", "F5PS") then SUP_CNT_TYPE = coalesce(sup_prospect_cnt, 0);
+
+    NEW_AE_FLAG = (index(upcase(AE_CATEGORY), "NEW AE") > 0);
+
+    drop _T;
+run;
+
+
+/* 0.3 LOAD SUMMARY - one row per item, columns by segment     */
+/*     each account / AE writes one line per item (LINK OUT)   */
+data work._S0_ACC;
+    length ITEM $50;
+    set work.ACCOUNT_CLEAN(keep=SEG CURRENT_AE_ID ORIGINAL_AE_FATE POTENTIAL_REVENUE_NUM);
+
+    ORD = 1;  ITEM = "ACCOUNTS - rows loaded";
+              VALUE = 1;                                                  link OUT;
+    ORD = 3;  ITEM = "ACCOUNTS - with a baseline AE";
+              VALUE = (not missing(CURRENT_AE_ID));                       link OUT;
+    ORD = 4;  ITEM = "ACCOUNTS - without a baseline AE";
+              VALUE = missing(CURRENT_AE_ID);                             link OUT;
+    ORD = 5;  ITEM = "   of which: type mismatch blanked in prep";
+              VALUE = (ORIGINAL_AE_FATE = "MISMATCH BLANKED");            link OUT;
+    ORD = 6;  ITEM = "   of which: F500 mismatch blanked in prep";
+              VALUE = (ORIGINAL_AE_FATE = "F500 MISMATCH BLANKED");       link OUT;
+    ORD = 7;  ITEM = "   of which: AE left company";
+              VALUE = (ORIGINAL_AE_FATE = "LEFT COMPANY");                link OUT;
+    ORD = 8;  ITEM = "   of which: AE removed in prep";
+              VALUE = (ORIGINAL_AE_FATE = "REMOVED IN PREP");             link OUT;
+    ORD = 9;  ITEM = "   of which: no AE in source / not in AE file";
+              VALUE = (missing(CURRENT_AE_ID) and ORIGINAL_AE_FATE not in
+                       ("MISMATCH BLANKED", "F500 MISMATCH BLANKED",
+                        "LEFT COMPANY", "REMOVED IN PREP"));              link OUT;
+    ORD = 10; ITEM = "ACCOUNTS - no segment (should be 0)";
+              VALUE = missing(SEG);                                       link OUT;
+    ORD = 11; ITEM = "REVENUE - potential revenue loaded";
+              VALUE = coalesce(POTENTIAL_REVENUE_NUM, 0);                 link OUT;
+    ORD = 12; ITEM = "REVENUE - on accounts with a baseline AE";
+              VALUE = (not missing(CURRENT_AE_ID))
+                      * coalesce(POTENTIAL_REVENUE_NUM, 0);               link OUT;
+    return;
+
+OUT:
+    EX    = VALUE * (SEG = "EX");
+    PS    = VALUE * (SEG = "PS");
+    F5EX  = VALUE * (SEG = "F5EX");
+    F5PS  = VALUE * (SEG = "F5PS");
+    TOTAL = VALUE;
+    output;
+    return;
+
+    keep ORD ITEM EX PS F5EX F5PS TOTAL;
+run;
+
+proc sort data=work.ACCOUNT_CLEAN(keep=RESUP_KEY SEG) out=work._S0_ACC_D nodupkey;
+    by RESUP_KEY;
+run;
+proc sort data=work.AE_CLEAN(keep=AE_EMPLOYEE_ID SEG) out=work._S0_AE_D nodupkey;
+    by AE_EMPLOYEE_ID;
+run;
+
+data work._S0_DIST;
+    length ITEM $50;
+    set work._S0_ACC_D(in=A) work._S0_AE_D;
+    if A then do; ORD = 2;  ITEM = "ACCOUNTS - distinct account IDs"; end;
+    else      do; ORD = 14; ITEM = "AEs - distinct employee IDs";     end;
+    EX    = (SEG = "EX");
+    PS    = (SEG = "PS");
+    F5EX  = (SEG = "F5EX");
+    F5PS  = (SEG = "F5PS");
+    TOTAL = 1;
+    keep ORD ITEM EX PS F5EX F5PS TOTAL;
+run;
+
+data work._S0_AE;
+    length ITEM $50;
+    set work.AE_CLEAN(keep=SEG NEW_AE_FLAG AE_CATEGORY);
+
+    ORD = 13; ITEM = "AEs - rows loaded";
+              VALUE = 1;                                                  link OUT;
+    ORD = 15; ITEM = "AEs - new AEs";
+              VALUE = NEW_AE_FLAG;                                        link OUT;
+    ORD = 16; ITEM = "AEs - current AEs with no accounts";
+              VALUE = (index(upcase(AE_CATEGORY), "NO ACCOUNTS") > 0);    link OUT;
+    ORD = 17; ITEM = "AEs - current AEs with accounts";
+              VALUE = (index(upcase(AE_CATEGORY), "WITH ACCOUNTS") > 0);  link OUT;
+    ORD = 18; ITEM = "AEs - no segment (should be 0)";
+              VALUE = missing(SEG);                                       link OUT;
+    return;
+
+OUT:
+    EX    = VALUE * (SEG = "EX");
+    PS    = VALUE * (SEG = "PS");
+    F5EX  = VALUE * (SEG = "F5EX");
+    F5PS  = VALUE * (SEG = "F5PS");
+    TOTAL = VALUE;
+    output;
+    return;
+
+    keep ORD ITEM EX PS F5EX F5PS TOTAL;
+run;
+
+data work._S0_ALL;
+    set work._S0_ACC work._S0_DIST work._S0_AE;
+run;
+
+proc summary data=work._S0_ALL nway;
+    class ORD ITEM;
+    var EX PS F5EX F5PS TOTAL;
+    output out=work.S0_LOAD(drop=_TYPE_ _FREQ_) sum=;
+run;
+
+title "STEP 0 - WHAT WAS LOADED FROM THE V8 PREP";
+proc print data=work.S0_LOAD noobs;
+    var ITEM EX PS F5EX F5PS TOTAL;
+    format EX PS F5EX F5PS TOTAL comma20.;
+run;
+title;
+
+
+/* 0.4 LOAD CHECKS */
+data work.S0_CHECK;
+    length CHECK $40 RESULT $8;
+    if 0 then set work.ACCOUNT_CLEAN(keep=RESUP_KEY)      nobs=ACC_N;
+    if 0 then set work._S0_ACC_D(keep=RESUP_KEY)          nobs=ACC_D;
+    if 0 then set work.AE_CLEAN(keep=AE_EMPLOYEE_ID)      nobs=AE_N;
+    if 0 then set work._S0_AE_D(keep=AE_EMPLOYEE_ID)      nobs=AE_D;
+    set work.S0_LOAD(where=(ORD = 10) keep=ORD TOTAL rename=(TOTAL=ACC_NOSEG));
+    set work.S0_LOAD(where=(ORD = 18) keep=ORD TOTAL rename=(TOTAL=AE_NOSEG));
+
+    CHECK = "Account IDs unique";          RESULT = ifc(ACC_N = ACC_D,  "OK", "CHECK"); output;
+    CHECK = "AE IDs unique";               RESULT = ifc(AE_N  = AE_D,   "OK", "CHECK"); output;
+    CHECK = "Every account has a segment"; RESULT = ifc(ACC_NOSEG = 0,  "OK", "CHECK"); output;
+    CHECK = "Every AE has a segment";      RESULT = ifc(AE_NOSEG  = 0,  "OK", "CHECK"); output;
+    keep CHECK RESULT;
+run;
+
+title "STEP 0 - LOAD CHECKS (ALL SHOULD BE OK)";
+proc print data=work.S0_CHECK noobs; run;
+title;
+
+
+
+
+/*==============================================================*/
+/* PART 2 - VERSION 0 BASELINE                                  */
+/*==============================================================*/
+
+options obs=max replace nosyntaxcheck;
+%let syscc=0;
+
+
+/*--------------------------------------------------------------*/
+/* 2.0a KPI DICTIONARY - order, group, and which KPIs must add  */
+/*      up (EX + PS + F5EX + F5PS = ALL)                        */
+/*      GRP : 1 FIXED  2 ACCOUNTS  3 MOVEMENT  4 REVENUE        */
+/*            5 AEs    6 PER AE    7 MISMATCH  8 CHECK          */
+/*--------------------------------------------------------------*/
+
+data work.KPI_DICT;
+    length KPI $32 KPI_GROUP $12;
+    infile datalines truncover;
+    input KPI_ORD KPI $ GRP ADD;
+    KPI_GROUP = choosec(GRP, "1 FIXED", "2 ACCOUNTS", "3 MOVEMENT", "4 REVENUE",
+                             "5 AEs", "6 PER AE", "7 MISMATCH", "8 CHECK");
+    drop GRP;
+datalines;
+1  TOTAL_ACCOUNTS            1 1
+2  REVENUE_TOTAL             1 1
+3  TOTAL_AE                  1 1
+4  TOTAL_NEW_AES             1 1
+5  TOTAL_IDLE_CURRENT_AES    1 0
+6  NO_ELIGIBLE_AE_COUNT      1 1
+7  ASSIGNED_ACCOUNT_COUNT    2 1
+8  UNASSIGNED_ACCOUNT_COUNT  2 1
+9  ASSIGNMENT_RATE           2 0
+10 MOV_STAYED                3 1
+11 MOV_MOVED                 3 1
+12 MOV_LOST                  3 1
+13 MOV_ADDED                 3 1
+14 MOV_STILL_UNASSIGNED      3 1
+15 REVENUE_ASSIGNED          4 1
+16 REVENUE_UNASSIGNED        4 0
+17 UNASSIGNED_REVENUE_SHARE  4 0
+18 USED_AE_COUNT             5 1
+19 UNUSED_AE_COUNT           5 0
+20 AES_KEPT_ACCOUNTS         5 0
+21 AES_LOST_ALL_ACCOUNTS     5 0
+22 IDLE_CURRENT_AES_USED     5 0
+23 NEW_AE_USED               5 1
+24 ACCOUNTS_ON_NEW_AE        5 1
+25 REVENUE_ON_NEW_AE         5 0
+26 REVENUE_SHARE_ON_NEW_AE   5 0
+27 GEO1_NEEDING_HIRES        5 0
+28 AT_CAPACITY_COUNT         5 0
+29 AVG_CAPACITY_USE_PCT      5 0
+30 MIN_ACCTS_PER_AE          6 0
+31 AVG_ACCTS_PER_AE          6 0
+32 MAX_ACCTS_PER_AE          6 0
+33 MIN_AE_REVENUE            6 0
+34 AVG_AE_REVENUE            6 0
+35 MAX_AE_REVENUE            6 0
+36 TOTAL_GEO0_MISMATCH       7 0
+37 GEO0_MISMATCH_RATE        7 0
+38 MAX_GEO0_MISMATCH_PER_AE  7 0
+39 TOTAL_GEO1_MISMATCH       7 0
+40 GEO1_MISMATCH_RATE        7 0
+41 MAX_GEO1_MISMATCH_PER_AE  7 0
+42 TOTAL_GEO2_MISMATCH       7 0
+43 GEO2_MISMATCH_RATE        7 0
+44 MAX_GEO2_MISMATCH_PER_AE  7 0
+45 TOTAL_IND_MISMATCH        7 0
+46 IND_MISMATCH_RATE         7 0
+47 MAX_IND_MISMATCH_PER_AE   7 0
+48 TYPE_CHECK_FAILS          8 1
+;
+
+proc sort data=work.KPI_DICT out=work.KPI_DICT_K; by KPI; run;
+
+
+/*--------------------------------------------------------------*/
+/* 2.0b KPI BUILD - the one macro, used for V0 here and for     */
+/*      every version in Part 5. Inside : DATA steps + SUMMARY  */
+/*      acc / ae = account and AE table of ONE version          */
+/*--------------------------------------------------------------*/
+
+%macro KPI_BUILD(acc=, ae=, out=, version=, scenario=);
+
+    /* A) account flags - one column per KPI, summed by segment */
+    data work._KA;
+        set &acc;
+        TOTAL_ACCOUNTS           = 1;
+        REVENUE_TOTAL            = coalesce(POTENTIAL_REVENUE_NUM, 0);
+        NO_ELIGIBLE_AE_COUNT     = NO_ELIGIBLE_AE_FLAG;
+        ASSIGNED_ACCOUNT_COUNT   = (not missing(AE_EMPLOYEE_ID));
+        UNASSIGNED_ACCOUNT_COUNT = missing(AE_EMPLOYEE_ID);
+        MOV_STAYED               = (STATUS = "STAYED");
+        MOV_MOVED                = (STATUS = "MOVED");
+        MOV_LOST                 = (STATUS = "LOST");
+        MOV_ADDED                = (STATUS = "ADDED");
+        MOV_STILL_UNASSIGNED     = (STATUS = "STILL UNASSIGNED");
+        REVENUE_ASSIGNED         = ASSIGNED_POTENTIAL_REVENUE;
+        ACCOUNTS_ON_NEW_AE       = (index(upcase(AE_CATEGORY), "NEW AE") > 0);
+        REVENUE_ON_NEW_AE        = ACCOUNTS_ON_NEW_AE * ASSIGNED_POTENTIAL_REVENUE;
+        TOTAL_GEO0_MISMATCH      = GEO0_MISMATCH;
+        TOTAL_GEO1_MISMATCH      = GEO1_MISMATCH;
+        TOTAL_GEO2_MISMATCH      = GEO2_MISMATCH;
+        TOTAL_IND_MISMATCH       = IND_MISMATCH;
+        TYPE_CHECK_FAILS         = (TYPE_CHECK_OK = 0);
+        keep SEG TOTAL_ACCOUNTS REVENUE_TOTAL NO_ELIGIBLE_AE_COUNT
+             ASSIGNED_ACCOUNT_COUNT UNASSIGNED_ACCOUNT_COUNT
+             MOV_STAYED MOV_MOVED MOV_LOST MOV_ADDED MOV_STILL_UNASSIGNED
+             REVENUE_ASSIGNED ACCOUNTS_ON_NEW_AE REVENUE_ON_NEW_AE
+             TOTAL_GEO0_MISMATCH TOTAL_GEO1_MISMATCH TOTAL_GEO2_MISMATCH
+             TOTAL_IND_MISMATCH TYPE_CHECK_FAILS;
+    run;
+
+    /* class SEG gives the 4 segment rows AND the ALL row (_TYPE_=0) */
+    proc summary data=work._KA;
+        class SEG;
+        var TOTAL_ACCOUNTS REVENUE_TOTAL NO_ELIGIBLE_AE_COUNT
+            ASSIGNED_ACCOUNT_COUNT UNASSIGNED_ACCOUNT_COUNT
+            MOV_STAYED MOV_MOVED MOV_LOST MOV_ADDED MOV_STILL_UNASSIGNED
+            REVENUE_ASSIGNED ACCOUNTS_ON_NEW_AE REVENUE_ON_NEW_AE
+            TOTAL_GEO0_MISMATCH TOTAL_GEO1_MISMATCH TOTAL_GEO2_MISMATCH
+            TOTAL_IND_MISMATCH TYPE_CHECK_FAILS;
+        output out=work._KACC sum=;
+    run;
+
+    data work._KACC;
+        length KSEG $4;
+        set work._KACC;
+        if _TYPE_ = 0 then KSEG = "ALL";
+        else               KSEG = SEG;
+        drop _TYPE_ _FREQ_ SEG;
+    run;
+    proc sort data=work._KACC; by KSEG; run;
+
+    /* B) AE flags - counts, plus per-AE values for USED AEs only */
+    data work._KE;
+        set &ae;
+        TOTAL_AE               = 1;
+        TOTAL_NEW_AES          = NEW_AE_FLAG;
+        TOTAL_IDLE_CURRENT_AES = (POOL_FLAG = 1 and NEW_AE_FLAG = 0);
+        USED_AE_COUNT          = USED_FLAG;
+        UNUSED_AE_COUNT        = (USED_FLAG = 0);
+        AES_KEPT_ACCOUNTS      = (POOL_FLAG = 0 and USED_FLAG = 1);
+        AES_LOST_ALL_ACCOUNTS  = (POOL_FLAG = 0 and USED_FLAG = 0);
+        IDLE_CURRENT_AES_USED  = (POOL_USED_FLAG = 1 and NEW_AE_FLAG = 0);
+        NEW_AE_USED            = (POOL_USED_FLAG = 1 and NEW_AE_FLAG = 1);
+        AT_CAPACITY_COUNT      = AT_CAPACITY_FLAG;
+        if USED_FLAG = 1 then do;
+            _U_CAP  = CAPACITY_USE_PCT;
+            _U_ACC  = AE_ACCOUNT_COUNT;
+            _U_REV  = AE_POTENTIAL_REVENUE;
+            _U_GEO0 = AE_GEO0_MISMATCH;
+            _U_GEO1 = AE_GEO1_MISMATCH;
+            _U_GEO2 = AE_GEO2_MISMATCH;
+            _U_IND  = AE_IND_MISMATCH;
+        end;
+        keep SEG TOTAL_AE TOTAL_NEW_AES TOTAL_IDLE_CURRENT_AES
+             USED_AE_COUNT UNUSED_AE_COUNT AES_KEPT_ACCOUNTS AES_LOST_ALL_ACCOUNTS
+             IDLE_CURRENT_AES_USED NEW_AE_USED AT_CAPACITY_COUNT
+             _U_CAP _U_ACC _U_REV _U_GEO0 _U_GEO1 _U_GEO2 _U_IND;
+    run;
+
+    proc summary data=work._KE;
+        class SEG;
+        var TOTAL_AE TOTAL_NEW_AES TOTAL_IDLE_CURRENT_AES
+            USED_AE_COUNT UNUSED_AE_COUNT AES_KEPT_ACCOUNTS AES_LOST_ALL_ACCOUNTS
+            IDLE_CURRENT_AES_USED NEW_AE_USED AT_CAPACITY_COUNT
+            _U_CAP _U_ACC _U_REV _U_GEO0 _U_GEO1 _U_GEO2 _U_IND;
+        output out=work._KAE
+            sum(TOTAL_AE TOTAL_NEW_AES TOTAL_IDLE_CURRENT_AES
+                USED_AE_COUNT UNUSED_AE_COUNT AES_KEPT_ACCOUNTS AES_LOST_ALL_ACCOUNTS
+                IDLE_CURRENT_AES_USED NEW_AE_USED AT_CAPACITY_COUNT) =
+            mean(_U_CAP)  = AVG_CAPACITY_USE_PCT
+            min(_U_ACC)   = MIN_ACCTS_PER_AE
+            mean(_U_ACC)  = AVG_ACCTS_PER_AE
+            max(_U_ACC)   = MAX_ACCTS_PER_AE
+            min(_U_REV)   = MIN_AE_REVENUE
+            mean(_U_REV)  = AVG_AE_REVENUE
+            max(_U_REV)   = MAX_AE_REVENUE
+            max(_U_GEO0)  = MAX_GEO0_MISMATCH_PER_AE
+            max(_U_GEO1)  = MAX_GEO1_MISMATCH_PER_AE
+            max(_U_GEO2)  = MAX_GEO2_MISMATCH_PER_AE
+            max(_U_IND)   = MAX_IND_MISMATCH_PER_AE;
+    run;
+
+    data work._KAE;
+        length KSEG $4;
+        set work._KAE;
+        if _TYPE_ = 0 then KSEG = "ALL";
+        else               KSEG = SEG;
+        drop _TYPE_ _FREQ_ SEG;
+    run;
+    proc sort data=work._KAE; by KSEG; run;
+
+    /* C) GEO1 territories needing a hire - distinct GEO1 of new AEs used */
+    data work._KH;
+        set &ae(keep=SEG AE_GEO1 POOL_USED_FLAG NEW_AE_FLAG);
+        if POOL_USED_FLAG = 1 and NEW_AE_FLAG = 1 and not missing(AE_GEO1);
+        keep SEG AE_GEO1;
+    run;
+    proc sort data=work._KH out=work._KH_SEG nodupkey; by SEG AE_GEO1; run;
+    proc sort data=work._KH out=work._KH_ALL(keep=AE_GEO1) nodupkey; by AE_GEO1; run;
+
+    data work._KH2;
+        length KSEG $4;
+        set work._KH_SEG(in=S) work._KH_ALL;
+        if S then KSEG = SEG;
+        else      KSEG = "ALL";
+        keep KSEG;
+    run;
+
+    proc summary data=work._KH2 nway;
+        class KSEG;
+        output out=work._KHIRE(drop=_TYPE_ rename=(_FREQ_=GEO1_NEEDING_HIRES));
+    run;
+
+    /* D) one row per segment + ALL, in dictionary order, with labels */
+    data &out;
+        length VERSION 8 SCENARIO_NAME $40 SEGMENT_ORD 8 SEGMENT $16 KSEG $4
+               TOTAL_ACCOUNTS REVENUE_TOTAL TOTAL_AE TOTAL_NEW_AES
+               TOTAL_IDLE_CURRENT_AES NO_ELIGIBLE_AE_COUNT
+               ASSIGNED_ACCOUNT_COUNT UNASSIGNED_ACCOUNT_COUNT ASSIGNMENT_RATE
+               MOV_STAYED MOV_MOVED MOV_LOST MOV_ADDED MOV_STILL_UNASSIGNED
+               REVENUE_ASSIGNED REVENUE_UNASSIGNED UNASSIGNED_REVENUE_SHARE
+               USED_AE_COUNT UNUSED_AE_COUNT AES_KEPT_ACCOUNTS AES_LOST_ALL_ACCOUNTS
+               IDLE_CURRENT_AES_USED NEW_AE_USED ACCOUNTS_ON_NEW_AE
+               REVENUE_ON_NEW_AE REVENUE_SHARE_ON_NEW_AE GEO1_NEEDING_HIRES
+               AT_CAPACITY_COUNT AVG_CAPACITY_USE_PCT
+               MIN_ACCTS_PER_AE AVG_ACCTS_PER_AE MAX_ACCTS_PER_AE
+               MIN_AE_REVENUE AVG_AE_REVENUE MAX_AE_REVENUE
+               TOTAL_GEO0_MISMATCH GEO0_MISMATCH_RATE MAX_GEO0_MISMATCH_PER_AE
+               TOTAL_GEO1_MISMATCH GEO1_MISMATCH_RATE MAX_GEO1_MISMATCH_PER_AE
+               TOTAL_GEO2_MISMATCH GEO2_MISMATCH_RATE MAX_GEO2_MISMATCH_PER_AE
+               TOTAL_IND_MISMATCH  IND_MISMATCH_RATE  MAX_IND_MISMATCH_PER_AE
+               TYPE_CHECK_FAILS 8;
+        merge work._KACC work._KAE work._KHIRE;
+        by KSEG;
+
+        VERSION       = &version;
+        SCENARIO_NAME = "&scenario";
+        SEGMENT_ORD   = whichc(KSEG, "EX", "PS", "F5EX", "F5PS", "ALL");
+        SEGMENT       = choosec(SEGMENT_ORD, "EXISTING", "PROSPECT",
+                                "F500 EXISTING", "F500 PROSPECT", "ALL");
+
+        GEO1_NEEDING_HIRES = coalesce(GEO1_NEEDING_HIRES, 0);
+        REVENUE_UNASSIGNED = REVENUE_TOTAL - REVENUE_ASSIGNED;
+
+        if TOTAL_ACCOUNTS   > 0 then ASSIGNMENT_RATE          = ASSIGNED_ACCOUNT_COUNT / TOTAL_ACCOUNTS;
+        if REVENUE_TOTAL    > 0 then UNASSIGNED_REVENUE_SHARE = REVENUE_UNASSIGNED / REVENUE_TOTAL;
+        if REVENUE_ASSIGNED > 0 then REVENUE_SHARE_ON_NEW_AE  = REVENUE_ON_NEW_AE / REVENUE_ASSIGNED;
+        if ASSIGNED_ACCOUNT_COUNT > 0 then do;
+            GEO0_MISMATCH_RATE = TOTAL_GEO0_MISMATCH / ASSIGNED_ACCOUNT_COUNT;
+            GEO1_MISMATCH_RATE = TOTAL_GEO1_MISMATCH / ASSIGNED_ACCOUNT_COUNT;
+            GEO2_MISMATCH_RATE = TOTAL_GEO2_MISMATCH / ASSIGNED_ACCOUNT_COUNT;
+            IND_MISMATCH_RATE  = TOTAL_IND_MISMATCH  / ASSIGNED_ACCOUNT_COUNT;
+        end;
+
+        format ASSIGNMENT_RATE UNASSIGNED_REVENUE_SHARE REVENUE_SHARE_ON_NEW_AE
+               AVG_CAPACITY_USE_PCT GEO0_MISMATCH_RATE GEO1_MISMATCH_RATE
+               GEO2_MISMATCH_RATE IND_MISMATCH_RATE percent8.1;
+
+        label
+            TOTAL_ACCOUNTS           = "Fixed - Total accounts"
+            REVENUE_TOTAL            = "Fixed - Total potential revenue"
+            TOTAL_AE                 = "Fixed - Total AEs"
+            TOTAL_NEW_AES            = "Fixed - New AEs available (hires)"
+            TOTAL_IDLE_CURRENT_AES   = "Fixed - Current AEs starting with no accounts"
+            NO_ELIGIBLE_AE_COUNT     = "Fixed - Accounts with no eligible AE"
+            ASSIGNED_ACCOUNT_COUNT   = "Accounts - Assigned"
+            UNASSIGNED_ACCOUNT_COUNT = "Accounts - Unassigned"
+            ASSIGNMENT_RATE          = "Accounts - Assignment rate"
+            MOV_STAYED               = "Movement - Stayed (same AE)"
+            MOV_MOVED                = "Movement - Moved (AE to AE)"
+            MOV_LOST                 = "Movement - Lost (AE to unassigned)"
+            MOV_ADDED                = "Movement - Added (unassigned to AE)"
+            MOV_STILL_UNASSIGNED     = "Movement - Still unassigned"
+            REVENUE_ASSIGNED         = "Revenue - Assigned"
+            REVENUE_UNASSIGNED       = "Revenue - Unassigned"
+            UNASSIGNED_REVENUE_SHARE = "Revenue - Unassigned share"
+            USED_AE_COUNT            = "AEs - Used (1+ accounts)"
+            UNUSED_AE_COUNT          = "AEs - Not used (0 accounts)"
+            AES_KEPT_ACCOUNTS        = "AEs - Had accounts, still have accounts"
+            AES_LOST_ALL_ACCOUNTS    = "AEs - Had accounts, now 0"
+            IDLE_CURRENT_AES_USED    = "AEs - Current AEs with no accounts, now used"
+            NEW_AE_USED              = "AEs - New AEs used (hires)"
+            ACCOUNTS_ON_NEW_AE       = "AEs - Accounts on new AEs"
+            REVENUE_ON_NEW_AE        = "AEs - Revenue on new AEs"
+            REVENUE_SHARE_ON_NEW_AE  = "AEs - Revenue share on new AEs"
+            GEO1_NEEDING_HIRES       = "AEs - GEO1 territories needing a hire"
+            AT_CAPACITY_COUNT        = "AEs - At max accounts"
+            AVG_CAPACITY_USE_PCT     = "AEs - Average use of max accounts"
+            MIN_ACCTS_PER_AE         = "Per AE - Min accounts"
+            AVG_ACCTS_PER_AE         = "Per AE - Avg accounts"
+            MAX_ACCTS_PER_AE         = "Per AE - Max accounts"
+            MIN_AE_REVENUE           = "Per AE - Min revenue"
+            AVG_AE_REVENUE           = "Per AE - Avg revenue"
+            MAX_AE_REVENUE           = "Per AE - Max revenue"
+            TOTAL_GEO0_MISMATCH      = "Mismatch - GEO0 total"
+            GEO0_MISMATCH_RATE       = "Mismatch - GEO0 rate"
+            MAX_GEO0_MISMATCH_PER_AE = "Mismatch - GEO0 max per AE"
+            TOTAL_GEO1_MISMATCH      = "Mismatch - GEO1 total"
+            GEO1_MISMATCH_RATE       = "Mismatch - GEO1 rate"
+            MAX_GEO1_MISMATCH_PER_AE = "Mismatch - GEO1 max per AE"
+            TOTAL_GEO2_MISMATCH      = "Mismatch - GEO2 total"
+            GEO2_MISMATCH_RATE       = "Mismatch - GEO2 rate"
+            MAX_GEO2_MISMATCH_PER_AE = "Mismatch - GEO2 max per AE"
+            TOTAL_IND_MISMATCH       = "Mismatch - Industry total"
+            IND_MISMATCH_RATE        = "Mismatch - Industry rate"
+            MAX_IND_MISMATCH_PER_AE  = "Mismatch - Industry max per AE"
+            TYPE_CHECK_FAILS         = "Check - Type mismatches (must be 0)";
+    run;
+
+    proc sort data=&out; by SEGMENT_ORD; run;
+
+%mend KPI_BUILD;
+
+
+/*--------------------------------------------------------------*/
+/* 2.1 AE LOOKUP - KEYED ON EMPLOYEE ID (TEXT)                  */
+/*--------------------------------------------------------------*/
+
+data work.AE_LOOKUP;
+    length AE_EMPLOYEE_ID $32 AE $60 AE_SEGMENT $16;
+    set work.AE_CLEAN(keep=AE_EMPLOYEE_ID AE_NAME SEGMENT AE_CATEGORY
+                           AE_GEO0 AE_GEO1 AE_GEO2 AE_SUBIND);
+    AE         = AE_NAME;
+    AE_SEGMENT = SEGMENT;
+    drop AE_NAME SEGMENT;
+run;
+
+proc sort data=work.AE_LOOKUP nodupkey dupout=work.AE_ID_DUPS;
+    by AE_EMPLOYEE_ID;
+run;
+
+title "PART 2 - DUPLICATE AE IDS (SHOULD BE EMPTY)";
+proc print data=work.AE_ID_DUPS noobs; run;
+title;
+
+proc sort data=work.AE_CLEAN out=work.P2_AE_BASE;
+    by AE_EMPLOYEE_ID;
+run;
+
+
+/*--------------------------------------------------------------*/
+/* 2.2 ACCOUNT TABLE - VERSION 0                                */
+/*   a) baseline AE details (CURRENT_AE_ID)                     */
+/*   b) segment of the original AE                              */
+/*   c) is there any AE of the account's segment in its GEO1    */
+/*--------------------------------------------------------------*/
+
+/* a) baseline AE */
+proc sort data=work.ACCOUNT_CLEAN out=work._P2_A;
+    by CURRENT_AE_ID;
+run;
+
+data work._P2_A;
+    length AE_EMPLOYEE_ID $32;
+    merge work._P2_A(in=A)
+          work.AE_LOOKUP(in=L rename=(AE_EMPLOYEE_ID=CURRENT_AE_ID));
+    by CURRENT_AE_ID;
+    if A;
+    if L and not missing(CURRENT_AE_ID) then AE_EMPLOYEE_ID = CURRENT_AE_ID;
+    else do;
+        AE_EMPLOYEE_ID = "";
+        call missing(AE, AE_SEGMENT, AE_CATEGORY, AE_GEO0, AE_GEO1, AE_GEO2, AE_SUBIND);
+    end;
+run;
+
+/* b) original AE segment */
+proc sort data=work._P2_A;
+    by ORIGINAL_AE_ID;
+run;
+
+data work._P2_A;
+    merge work._P2_A(in=A)
+          work.P2_AE_BASE(keep=AE_EMPLOYEE_ID SEGMENT
+                          rename=(AE_EMPLOYEE_ID=ORIGINAL_AE_ID SEGMENT=ORIG_AE_SEGMENT));
+    by ORIGINAL_AE_ID;
+    if A;
+    if missing(ORIGINAL_AE_ID) then ORIG_AE_SEGMENT = "";
+run;
+
+/* c) same-segment AE in the account's GEO1 */
+proc sort data=work.AE_CLEAN(keep=SEGMENT AE_GEO1 where=(not missing(AE_GEO1)))
+          out=work._P2_G nodupkey;
+    by SEGMENT AE_GEO1;
+run;
+
+proc sort data=work._P2_A;
+    by SEGMENT ACCOUNT_GEO1;
+run;
+
+data work.P2_ACC;
+    merge work._P2_A(in=A)
+          work._P2_G(in=G rename=(AE_GEO1=ACCOUNT_GEO1));
+    by SEGMENT ACCOUNT_GEO1;
+    if A;
+    NO_SAME_GEO1_AE = (not G);
+run;
+
+proc sort data=work.P2_ACC;
+    by RESUP_KEY;
+run;
+
+/* the V0 account table */
+data work.OPT_ACCOUNT_VERSIONS;
+    length VERSION 8 SCENARIO_NAME $40 ORIGINAL_AE_TYPE $16 STATUS $16;
+    set work.P2_ACC;
+
+    VERSION       = 0;
+    SCENARIO_NAME = "Baseline";
+
+    if missing(ORIGINAL_AE_ID)           then ORIGINAL_AE_TYPE = "NO ORIGINAL AE";
+    else if not missing(ORIG_AE_SEGMENT) then ORIGINAL_AE_TYPE = ORIG_AE_SEGMENT;
+    else                                      ORIGINAL_AE_TYPE = "NOT IN AE TABLE";
+
+    NO_ELIGIBLE_AE_FLAG = (NO_SAME_GEO1_AE = 1 and missing(CURRENT_AE_ID));
+
+    /* mismatch flags, assigned revenue, type check */
+    /* blank on either side = match ; no AE = missing */
+    if missing(AE_EMPLOYEE_ID) then do;
+        GEO0_MISMATCH = .; GEO1_MISMATCH = .;
+        GEO2_MISMATCH = .; IND_MISMATCH  = .;
+        ASSIGNED_POTENTIAL_REVENUE = 0;
+        TYPE_CHECK_OK = .;
+    end;
+    else do;
+        GEO0_MISMATCH = (not missing(ACCOUNT_GEO0) and not missing(AE_GEO0)
+                         and upcase(strip(ACCOUNT_GEO0)) ne upcase(strip(AE_GEO0)));
+        GEO1_MISMATCH = (not missing(ACCOUNT_GEO1) and not missing(AE_GEO1)
+                         and upcase(strip(ACCOUNT_GEO1)) ne upcase(strip(AE_GEO1)));
+        GEO2_MISMATCH = (not missing(ACCOUNT_GEO2) and not missing(AE_GEO2)
+                         and upcase(strip(ACCOUNT_GEO2)) ne upcase(strip(AE_GEO2)));
+        IND_MISMATCH  = (not missing(ACCOUNT_SUBIND) and not missing(AE_SUBIND)
+                         and upcase(strip(ACCOUNT_SUBIND)) ne upcase(strip(AE_SUBIND)));
+        ASSIGNED_POTENTIAL_REVENUE = coalesce(POTENTIAL_REVENUE_NUM, 0);
+        TYPE_CHECK_OK = (AE_SEGMENT = SEGMENT);
+    end;
+
+    /* baseline movement : every account is where it starts */
+    if missing(AE_EMPLOYEE_ID) then STATUS = "STILL UNASSIGNED";
+    else                            STATUS = "STAYED";
+
+    drop ORIG_AE_SEGMENT;
+run;
+
+/* HARD STOP - every account with a baseline AE must find that AE */
+data _null_;
+    set work.OPT_ACCOUNT_VERSIONS end=LAST;
+    retain N_BAD 0;
+    if not missing(CURRENT_AE_ID) and missing(AE_EMPLOYEE_ID) then N_BAD + 1;
+    if LAST then do;
+        if N_BAD = 0 then put "NOTE: all baseline accounts matched an AE on ID.";
+        else do;
+            put "ERROR: " N_BAD "accounts have a baseline AE ID with no AE match - Part 2 stopped.";
+            abort cancel;
+        end;
+    end;
+run;
+
+
+/*--------------------------------------------------------------*/
+/* 2.3 AE ROLLUP - VERSION 0                                    */
+/*--------------------------------------------------------------*/
+
+proc summary data=work.OPT_ACCOUNT_VERSIONS nway;
+    class AE_EMPLOYEE_ID;
+    where not missing(AE_EMPLOYEE_ID);
+    var ASSIGNED_POTENTIAL_REVENUE
+        GEO0_MISMATCH GEO1_MISMATCH GEO2_MISMATCH IND_MISMATCH;
+    output out=work.AE_METRICS(drop=_TYPE_ _FREQ_)
+        n(ASSIGNED_POTENTIAL_REVENUE)   = AE_ACCOUNT_COUNT
+        sum(ASSIGNED_POTENTIAL_REVENUE) = AE_POTENTIAL_REVENUE
+        sum(GEO0_MISMATCH)              = AE_GEO0_MISMATCH
+        sum(GEO1_MISMATCH)              = AE_GEO1_MISMATCH
+        sum(GEO2_MISMATCH)              = AE_GEO2_MISMATCH
+        sum(IND_MISMATCH)               = AE_IND_MISMATCH;
+run;
+
+
+/*--------------------------------------------------------------*/
+/* 2.4 AE TABLE - VERSION 0                                     */
+/*   POOL_FLAG = 1 -> 0 baseline accounts (new or current AE)   */
+/*--------------------------------------------------------------*/
+
+data work.OPT_AE_VERSIONS;
+    length VERSION 8 SCENARIO_NAME $40 AE_OUTCOME $30;
+    merge work.P2_AE_BASE(in=A) work.AE_METRICS;
+    by AE_EMPLOYEE_ID;
+    if A;
+
+    VERSION       = 0;
+    SCENARIO_NAME = "Baseline";
+
+    AE_ACCOUNT_COUNT     = coalesce(AE_ACCOUNT_COUNT, 0);
+    AE_POTENTIAL_REVENUE = coalesce(AE_POTENTIAL_REVENUE, 0);
+    AE_GEO0_MISMATCH     = coalesce(AE_GEO0_MISMATCH, 0);
+    AE_GEO1_MISMATCH     = coalesce(AE_GEO1_MISMATCH, 0);
+    AE_GEO2_MISMATCH     = coalesce(AE_GEO2_MISMATCH, 0);
+    AE_IND_MISMATCH      = coalesce(AE_IND_MISMATCH, 0);
+
+    POOL_FLAG      = (AE_ACCOUNT_COUNT = 0);
+    USED_FLAG      = (AE_ACCOUNT_COUNT > 0);
+    POOL_USED_FLAG = 0;
+    HIRE_FLAG      = 0;
+
+    ACCOUNTS_GAINED_AE   = 0;
+    ACCOUNTS_LOST_AE     = 0;
+    ACCOUNTS_STAYED_SAME = AE_ACCOUNT_COUNT;
+    NET_CHANGE           = 0;
+    CAPACITY_USE_PCT     = .;      /* no limits at baseline */
+    AT_CAPACITY_FLAG     = .;
+
+    if POOL_FLAG = 1 and NEW_AE_FLAG = 1 then AE_OUTCOME = "NEW AE - NO ACCOUNTS";
+    else if POOL_FLAG = 1                then AE_OUTCOME = "CURRENT AE - NO ACCOUNTS";
+    else                                      AE_OUTCOME = "BASELINE AE";
+run;
+
+
+/*--------------------------------------------------------------*/
+/* 2.5 KPI TABLE - VERSION 0                                    */
+/*--------------------------------------------------------------*/
+
+%KPI_BUILD(acc=work.OPT_ACCOUNT_VERSIONS, ae=work.OPT_AE_VERSIONS,
+           out=work.OPT_KPI_LONG, version=0, scenario=Baseline)
+
+data work.OPT_KPI_SUMMARY;
+    length VERSION 8 SCENARIO_NAME $40 SEGMENT_ORD 8 SEGMENT $16 KSEG $4
+           SOLVER_STATUS $30 CONSTRAINT_SUMMARY $2000;
+    set work.OPT_KPI_LONG;
+    SOLVER_STATUS      = "BASELINE";
+    CONSTRAINT_SUMMARY = "BASELINE - NO OPTIMISATION | accounts with the AE they held before optimisation";
+    label SOLVER_STATUS      = "Settings - Solver status"
+          CONSTRAINT_SUMMARY = "Settings - Constraint summary";
+run;
+
+
+/*--------------------------------------------------------------*/
+/* 2.6 BASELINE KPI PRINT - every KPI, columns by segment       */
+/*--------------------------------------------------------------*/
+
+proc sort data=work.OPT_KPI_LONG out=work._P2V; by KSEG; run;
+
+proc transpose data=work._P2V out=work._P2V_L(rename=(COL1=VALUE))
+               name=KPI label=KPI_LABEL;
+    by KSEG;
+    var TOTAL_ACCOUNTS -- TYPE_CHECK_FAILS;
+run;
+
+proc sort data=work._P2V_L; by KPI; run;
+
+data work._P2V_L;
+    merge work._P2V_L(in=V) work.KPI_DICT_K(keep=KPI KPI_ORD KPI_GROUP);
+    by KPI;
+    if V;
+run;
+
+proc sort data=work._P2V_L; by KPI_ORD KPI_GROUP KPI KPI_LABEL KSEG; run;
+
+proc transpose data=work._P2V_L out=work.P2_KPI_PRINT(drop=_NAME_);
+    by KPI_ORD KPI_GROUP KPI KPI_LABEL;
+    id KSEG;
+    var VALUE;
+run;
+
+title "PART 2 - BASELINE KPIs (EX / PS / F5EX / F5PS / ALL)";
+proc print data=work.P2_KPI_PRINT noobs;
+    var KPI_GROUP KPI KPI_LABEL EX PS F5EX F5PS ALL;
+    format EX PS F5EX F5PS ALL best14.;
+run;
+title;
+
+
+
+
+/*==============================================================*/
+/* PART 3 - SCENARIO SETTINGS (V18)                             */
+/*==============================================================*/
+
+options obs=max replace nosyntaxcheck;
+%let syscc=0;
+
+/* ---- SET SCENARIO HERE ---- */
+
+%let VERSION       = 1;           /* whole number >= 1 (0 = baseline)       */
+%let SCENARIO_NAME = Version 1;
+
+/*--------------------------------------------------------------*/
+/* SETTINGS TABLE - one row per constraint x segment (64 rows)  */
+/*                                                              */
+/*   CONSTRAINT  SEG  ON  MODE  VALUE                           */
+/*   ON    : 1 = on , 0 = off                                   */
+/*   MODE  : . when the constraint has no mode                  */
+/*           MINACC / MINREV / MAXREV : MIN or MAX              */
+/*              base AE limit = min or max of (baseline, VALUE) */
+/*           GEO0 / GEO1 / GEO2 / IND : CAP or BASE             */
+/*              CAP = VALUE ; BASE = AE baseline + VALUE        */
+/*   base AE = has baseline accounts ; pool AE = 0 baseline     */
+/*                                                              */
+/*   MAXCAP  max accounts per AE (base AE: max(baseline,VALUE)) */
+/*   MINACC  min accounts per AE                                */
+/*   SUP     max accounts per AE = max(SUP count, VALUE)        */
+/*   MINGAIN min accounts gained   (base AEs only)              */
+/*   MAXLOSS max accounts lost     (base AEs only)              */
+/*   MINLOSS min accounts lost     (base AEs only)              */
+/*   MINREV  min revenue per AE                                 */
+/*   MAXREV  max revenue per AE                                 */
+/*   NEWAE   max new AEs used in the segment                    */
+/*   PENNEW  penalty per new AE used (goal only)                */
+/*   PENCUR  penalty per idle current AE used (goal only)       */
+/*   GEO0 GEO1 GEO2 IND  mismatches per AE                      */
+/*   MOVED   max accounts moved AE to AE in the segment         */
+/*                                                              */
+/*   no blank lines or comments inside the datalines            */
+/*--------------------------------------------------------------*/
+
+data work.P3_SETTINGS_IN;
+    length CONSTRAINT $8 SEG $4 MODE $4;
+    infile datalines truncover;
+    input CONSTRAINT $ SEG $ ON MODE $ VALUE;
+datalines;
+MAXCAP   EX    1  .     8
+MAXCAP   PS    1  .     8
+MAXCAP   F5EX  1  .     8
+MAXCAP   F5PS  1  .     8
+MINACC   EX    0  MIN   1
+MINACC   PS    0  MIN   1
+MINACC   F5EX  0  MIN   1
+MINACC   F5PS  0  MIN   1
+SUP      EX    0  .     4
+SUP      PS    0  .     4
+SUP      F5EX  0  .     4
+SUP      F5PS  0  .     4
+MINGAIN  EX    0  .     0
+MINGAIN  PS    0  .     0
+MINGAIN  F5EX  0  .     0
+MINGAIN  F5PS  0  .     0
+MAXLOSS  EX    0  .     5
+MAXLOSS  PS    0  .     5
+MAXLOSS  F5EX  0  .     5
+MAXLOSS  F5PS  0  .     5
+MINLOSS  EX    0  .     0
+MINLOSS  PS    0  .     0
+MINLOSS  F5EX  0  .     0
+MINLOSS  F5PS  0  .     0
+MINREV   EX    0  MAX   7000
+MINREV   PS    0  MAX   7000
+MINREV   F5EX  0  MAX   7000
+MINREV   F5PS  0  MAX   7000
+MAXREV   EX    0  MAX   0
+MAXREV   PS    0  MAX   0
+MAXREV   F5EX  0  MAX   0
+MAXREV   F5PS  0  MAX   0
+NEWAE    EX    1  .     20
+NEWAE    PS    1  .     20
+NEWAE    F5EX  1  .     20
+NEWAE    F5PS  1  .     20
+PENNEW   EX    1  .     1500
+PENNEW   PS    1  .     1500
+PENNEW   F5EX  1  .     1500
+PENNEW   F5PS  1  .     1500
+PENCUR   EX    1  .     0
+PENCUR   PS    1  .     0
+PENCUR   F5EX  1  .     0
+PENCUR   F5PS  1  .     0
+GEO0     EX    0  CAP   0
+GEO0     PS    0  CAP   0
+GEO0     F5EX  0  CAP   0
+GEO0     F5PS  0  CAP   0
+GEO1     EX    1  BASE  0
+GEO1     PS    1  BASE  0
+GEO1     F5EX  1  BASE  0
+GEO1     F5PS  1  BASE  0
+GEO2     EX    1  BASE  0
+GEO2     PS    1  BASE  0
+GEO2     F5EX  0  BASE  0
+GEO2     F5PS  0  BASE  0
+IND      EX    0  BASE  0
+IND      PS    0  BASE  0
+IND      F5EX  0  BASE  0
+IND      F5PS  0  BASE  0
+MOVED    EX    1  .     50
+MOVED    PS    1  .     50
+MOVED    F5EX  0  .     0
+MOVED    F5PS  0  .     0
+;
+
+
+/* 3.1 VALIDATE + DESCRIBE EACH ROW */
+data work.P3_SETTINGS;
+    length CONSTRAINT $8 SEG $4 MODE $4 SEGMENT $16
+           THEME $24 SHORT $20 LEVEL $8;
+    set work.P3_SETTINGS_IN end=LAST;
+    retain N_ERR 0;
+
+    CONSTRAINT = upcase(strip(CONSTRAINT));
+    SEG        = upcase(strip(SEG));
+    MODE       = upcase(strip(MODE));
+
+    select (CONSTRAINT);
+        when ("MAXCAP")  do; CON_ORD = 1;  THEME_ORD = 1; THEME = "ACCOUNTS PER AE";  SHORT = "max accounts";      end;
+        when ("MINACC")  do; CON_ORD = 2;  THEME_ORD = 1; THEME = "ACCOUNTS PER AE";  SHORT = "min accounts";      end;
+        when ("SUP")     do; CON_ORD = 3;  THEME_ORD = 1; THEME = "ACCOUNTS PER AE";  SHORT = "SUP cap";           end;
+        when ("MINGAIN") do; CON_ORD = 4;  THEME_ORD = 2; THEME = "GAINS AND LOSSES"; SHORT = "min gained";        end;
+        when ("MAXLOSS") do; CON_ORD = 5;  THEME_ORD = 2; THEME = "GAINS AND LOSSES"; SHORT = "max lost";          end;
+        when ("MINLOSS") do; CON_ORD = 6;  THEME_ORD = 2; THEME = "GAINS AND LOSSES"; SHORT = "min lost";          end;
+        when ("MINREV")  do; CON_ORD = 7;  THEME_ORD = 3; THEME = "REVENUE PER AE";   SHORT = "min revenue";       end;
+        when ("MAXREV")  do; CON_ORD = 8;  THEME_ORD = 3; THEME = "REVENUE PER AE";   SHORT = "max revenue";       end;
+        when ("NEWAE")   do; CON_ORD = 9;  THEME_ORD = 4; THEME = "NEW AEs";          SHORT = "new AE cap";        end;
+        when ("PENNEW")  do; CON_ORD = 10; THEME_ORD = 4; THEME = "NEW AEs";          SHORT = "new AE penalty";    end;
+        when ("PENCUR")  do; CON_ORD = 11; THEME_ORD = 4; THEME = "NEW AEs";          SHORT = "idle AE penalty";   end;
+        when ("GEO0")    do; CON_ORD = 12; THEME_ORD = 5; THEME = "MISMATCH PER AE";  SHORT = "GEO0 mismatch";     LEVEL = "GEO0";     end;
+        when ("GEO1")    do; CON_ORD = 13; THEME_ORD = 5; THEME = "MISMATCH PER AE";  SHORT = "GEO1 mismatch";     LEVEL = "GEO1";     end;
+        when ("GEO2")    do; CON_ORD = 14; THEME_ORD = 5; THEME = "MISMATCH PER AE";  SHORT = "GEO2 mismatch";     LEVEL = "GEO2";     end;
+        when ("IND")     do; CON_ORD = 15; THEME_ORD = 5; THEME = "MISMATCH PER AE";  SHORT = "industry mismatch"; LEVEL = "Industry"; end;
+        when ("MOVED")   do; CON_ORD = 16; THEME_ORD = 6; THEME = "MOVES";            SHORT = "moved cap";         end;
+        otherwise do;
+            put "ERROR: unknown constraint " CONSTRAINT "in the settings table.";
+            N_ERR + 1;
+        end;
+    end;
+
+    select (SEG);
+        when ("EX")   do; SEGN = 1; SEGMENT = "EXISTING";      end;
+        when ("PS")   do; SEGN = 2; SEGMENT = "PROSPECT";      end;
+        when ("F5EX") do; SEGN = 3; SEGMENT = "F500 EXISTING"; end;
+        when ("F5PS") do; SEGN = 4; SEGMENT = "F500 PROSPECT"; end;
+        otherwise do;
+            put "ERROR: unknown segment " SEG "for " CONSTRAINT;
+            N_ERR + 1;
+        end;
+    end;
+
+    if ON not in (0, 1) then do;
+        put "ERROR: ON must be 0 or 1 - " CONSTRAINT SEG;
+        N_ERR + 1;
+    end;
+
+    if ON = 1 then do;
+        if CONSTRAINT in ("MINACC", "MINREV", "MAXREV") and MODE not in ("MIN", "MAX") then do;
+            put "ERROR: MODE must be MIN or MAX - " CONSTRAINT SEG;
+            N_ERR + 1;
+        end;
+        if CONSTRAINT in ("GEO0", "GEO1", "GEO2", "IND") and MODE not in ("CAP", "BASE") then do;
+            put "ERROR: MODE must be CAP or BASE - " CONSTRAINT SEG;
+            N_ERR + 1;
+        end;
+        if missing(VALUE) then do;
+            put "ERROR: VALUE must be a number when ON = 1 - " CONSTRAINT SEG;
+            N_ERR + 1;
+        end;
+    end;
+
+    if LAST then call symputx("P3_N_ERR", N_ERR);
+    drop N_ERR;
+run;
+
+/* full grid (16 x 4), no duplicates, valid version / name */
+proc sort data=work.P3_SETTINGS out=work._P3_U nodupkey dupout=work._P3_DUP;
+    by CONSTRAINT SEG;
+run;
+
+data _null_;
+    if 0 then set work._P3_U   nobs=NU;
+    if 0 then set work._P3_DUP nobs=ND;
+    length SCN $200;
+    N_ERR = &P3_N_ERR;
+    VER   = input("&VERSION", ?? best32.);
+    SCN   = strip("&SCENARIO_NAME");
+
+    if ND > 0 then do;
+        put "ERROR: " ND "duplicate constraint x segment rows in the settings table.";
+        N_ERR + 1;
+    end;
+    if NU ne 64 then do;
+        put "ERROR: settings table needs 64 rows (16 constraints x 4 segments), found " NU;
+        N_ERR + 1;
+    end;
+    if missing(VER) or VER < 1 or VER ne int(VER) then do;
+        put "ERROR: VERSION must be a whole number of 1 or more (0 is the baseline).";
+        N_ERR + 1;
+    end;
+    if missing(SCN) or indexc(SCN, ",;") > 0 or length(SCN) > 40 then do;
+        put "ERROR: SCENARIO_NAME must be filled, max 40 chars, no commas or semicolons.";
+        N_ERR + 1;
+    end;
+
+    if N_ERR > 0 then do;
+        put "ERROR: " N_ERR "setting problem(s) - fix the SET SCENARIO block. Part 3 stopped.";
+        abort cancel;
+    end;
+    else put "NOTE: scenario settings valid.";
+    stop;
+run;
+
+
+/* 3.2 CONSTRAINT SUMMARY - one clean line per segment */
+proc sort data=work.P3_SETTINGS out=work._P3_S;
+    by SEGN THEME_ORD CON_ORD;
+run;
+
+data work._P3_SUM;
+    length KSEG $4 CONSTRAINT_SUMMARY $2000
+           _V $24 _HL $6 _ITEM $120 _THEME_TXT $400 _BODY $1800 _OFF $400;
+    set work._P3_S;
+    by SEGN THEME_ORD;
+    retain _THEME_TXT _BODY _OFF;
+
+    if first.SEGN      then do; _BODY = ""; _OFF = ""; end;
+    if first.THEME_ORD then _THEME_TXT = "";
+
+    _V = strip(put(VALUE, comma20.));
+    if MODE = "MIN" then _HL = "lower";
+    else                 _HL = "higher";
+
+    if ON = 1 then do;
+        select (CONSTRAINT);
+            when ("MAXCAP")  _ITEM = "max " || strip(_V) || ", or baseline if higher";
+            when ("MINACC")  _ITEM = "min " || strip(_V) || ", or baseline if " || strip(_HL);
+            when ("SUP")     _ITEM = "max SUP count, or " || strip(_V) || " if higher";
+            when ("MINGAIN") _ITEM = "each AE gains at least " || strip(_V);
+            when ("MAXLOSS") _ITEM = "each AE loses at most " || strip(_V);
+            when ("MINLOSS") _ITEM = "each AE loses at least " || strip(_V);
+            when ("MINREV")  _ITEM = "min " || strip(_V) || ", or baseline if " || strip(_HL);
+            when ("MAXREV")  _ITEM = "max " || strip(_V) || ", or baseline if " || strip(_HL);
+            when ("NEWAE")   _ITEM = "max " || strip(_V) || " used";
+            when ("PENNEW")  _ITEM = "penalty " || strip(_V) || " per new AE used";
+            when ("PENCUR")  _ITEM = "penalty " || strip(_V) || " per idle current AE used";
+            when ("MOVED")   _ITEM = "max " || strip(_V) || " accounts moved AE to AE";
+            otherwise do;
+                if MODE = "BASE" then _ITEM = strip(LEVEL) || " baseline + " || strip(_V);
+                else                  _ITEM = strip(LEVEL) || " max " || strip(_V);
+            end;
+        end;
+        _THEME_TXT = catx("; ", _THEME_TXT, _ITEM);
+    end;
+    else _OFF = catx(", ", _OFF, SHORT);
+
+    if last.THEME_ORD and not missing(_THEME_TXT) then
+        _BODY = catx(" | ", _BODY, strip(THEME) || ": " || strip(_THEME_TXT));
+
+    if last.SEGN then do;
+        KSEG = SEG;
+        if missing(_BODY) then _BODY = "NO CONSTRAINTS ON";
+        CONSTRAINT_SUMMARY = catx(" | ", strip(SEGMENT) || " - Version &VERSION", _BODY);
+        if not missing(_OFF) then
+            CONSTRAINT_SUMMARY = catx(" | ", CONSTRAINT_SUMMARY, "OFF: " || strip(_OFF));
+        output;
+    end;
+
+    keep KSEG CONSTRAINT_SUMMARY;
+run;
+
+data work.OPT_SETTINGS_SUMMARY;
+    length KSEG $4 CONSTRAINT_SUMMARY $2000;
+    set work._P3_SUM end=LAST;
+    output;
+    if LAST then do;
+        KSEG = "ALL";
+        CONSTRAINT_SUMMARY = "ALL SEGMENTS - Version &VERSION | settings are set per segment - "
+                          || "see the EXISTING, PROSPECT, F500 EXISTING and F500 PROSPECT rows";
+        output;
+    end;
+run;
+
+proc sort data=work.OPT_SETTINGS_SUMMARY; by KSEG; run;
+
+
+/* 3.3 SETTINGS BY SEGMENT - one row per segment, used by Parts 4-5 */
+proc sort data=work.P3_SETTINGS out=work._P3_T;
+    by SEGN SEG CON_ORD;
+run;
+
+proc transpose data=work._P3_T out=work._P3_ON(drop=_NAME_) prefix=CTL_ON_;
+    by SEGN SEG; id CONSTRAINT; var ON;
+run;
+proc transpose data=work._P3_T out=work._P3_VAL(drop=_NAME_) prefix=CTL_VAL_;
+    by SEGN SEG; id CONSTRAINT; var VALUE;
+run;
+proc transpose data=work._P3_T out=work._P3_MOD(drop=_NAME_) prefix=CTL_MODE_;
+    by SEGN SEG; id CONSTRAINT; var MODE;
+run;
+
+data work.OPT_CONTROL_SEG;
+    merge work._P3_ON work._P3_VAL work._P3_MOD;
+    by SEGN SEG;
+run;
+
+proc sort data=work.OPT_CONTROL_SEG; by SEG; run;
+
+
+/* 3.4 PRINTS - settings grid + summary */
+data work._P3_G;
+    length CELL $24;
+    set work.P3_SETTINGS;
+    if ON = 0 then CELL = "off";
+    else if missing(MODE) then CELL = strip(put(VALUE, comma20.));
+    else CELL = catx(" ", MODE, strip(put(VALUE, comma20.)));
+    keep CON_ORD CONSTRAINT SEG CELL;
+run;
+
+proc sort data=work._P3_G; by CON_ORD CONSTRAINT SEG; run;
+
+proc transpose data=work._P3_G out=work.P3_GRID(drop=_NAME_);
+    by CON_ORD CONSTRAINT;
+    id SEG;
+    var CELL;
+run;
+
+title "PART 3 - VERSION &VERSION SETTINGS GRID";
+proc print data=work.P3_GRID noobs;
+    var CONSTRAINT EX PS F5EX F5PS;
+run;
+
+title "PART 3 - VERSION &VERSION CONSTRAINT SUMMARY";
+proc print data=work.OPT_SETTINGS_SUMMARY noobs;
+    var KSEG CONSTRAINT_SUMMARY;
+run;
+title;
+
+
+
+
+/*==============================================================*/
+/* PART 4 - OPTIMISATION (V18)                                  */
+/*==============================================================*/
+
+options obs=max replace nosyntaxcheck;
+%let syscc=0;
+
+/* GUARD - BASELINE AND SETTINGS TABLES MUST EXIST */
+data _null_;
+    length T $41;
+    do T = "WORK.OPT_ACCOUNT_VERSIONS", "WORK.OPT_AE_VERSIONS",
+           "WORK.OPT_KPI_LONG", "WORK.OPT_KPI_SUMMARY",
+           "WORK.OPT_CONTROL_SEG", "WORK.OPT_SETTINGS_SUMMARY";
+        if not exist(T) then do;
+            put "ERROR: " T " not found - run Step 0, Part 2 and Part 3 first.";
+            abort cancel;
+        end;
+    end;
+run;
+
+
+/* 4.1 ACCOUNT INPUT - ACCOUNT_IDX = 1, 2, 3 ... */
+data work.P4_ACCOUNTS;
+    set work.OPT_ACCOUNT_VERSIONS(where=(VERSION=0));
+    ACCOUNT_IDX = _N_;
+    REV         = coalesce(POTENTIAL_REVENUE_NUM, 0);
+    HAS_BASE_AE = (not missing(CURRENT_AE_ID));
+    ASEGN       = SEGN;
+    keep ACCOUNT_IDX RESUP_KEY REV CURRENT_AE_ID HAS_BASE_AE ASEGN
+         ACCOUNT_GEO0 ACCOUNT_GEO1 ACCOUNT_GEO2 ACCOUNT_SUBIND;
+run;
+
+
+/* 4.2 AE INPUT - limits per AE from its own segment's settings */
+proc sort data=work.OPT_AE_VERSIONS(where=(VERSION=0)) out=work._P4_AE;
+    by SEG;
+run;
+
+data work._P4_AE;
+    merge work._P4_AE(in=A) work.OPT_CONTROL_SEG(keep=SEG CTL_:);
+    by SEG;
+    if A;
+
+    ESEGN      = SEGN;
+    BASE_COUNT = coalesce(AE_ACCOUNT_COUNT, 0);
+    BASE_REV   = coalesce(AE_POTENTIAL_REVENUE, 0);
+
+    ON_MAXCAP_E = (CTL_ON_MAXCAP = 1);
+    if ON_MAXCAP_E then do;
+        if POOL_FLAG = 1 then LIM_MAXCAP = CTL_VAL_MAXCAP;
+        else                  LIM_MAXCAP = max(BASE_COUNT, CTL_VAL_MAXCAP);
+    end;
+
+    ON_MINACC_E = (CTL_ON_MINACC = 1);
+    if ON_MINACC_E then do;
+        if POOL_FLAG = 1                then LIM_MINACC = CTL_VAL_MINACC;
+        else if CTL_MODE_MINACC = "MIN" then LIM_MINACC = min(BASE_COUNT, CTL_VAL_MINACC);
+        else                                 LIM_MINACC = max(BASE_COUNT, CTL_VAL_MINACC);
+    end;
+
+    ON_MINGAIN_E = (CTL_ON_MINGAIN = 1 and POOL_FLAG = 0);
+    if ON_MINGAIN_E then LIM_MINGAIN = CTL_VAL_MINGAIN;
+    ON_MAXLOSS_E = (CTL_ON_MAXLOSS = 1 and POOL_FLAG = 0);
+    if ON_MAXLOSS_E then LIM_MAXLOSS = CTL_VAL_MAXLOSS;
+    ON_MINLOSS_E = (CTL_ON_MINLOSS = 1 and POOL_FLAG = 0);
+    if ON_MINLOSS_E then LIM_MINLOSS = CTL_VAL_MINLOSS;
+
+    ON_MINREV_E = (CTL_ON_MINREV = 1);
+    if ON_MINREV_E then do;
+        if POOL_FLAG = 1                then LIM_MINREV = CTL_VAL_MINREV;
+        else if CTL_MODE_MINREV = "MIN" then LIM_MINREV = min(BASE_REV, CTL_VAL_MINREV);
+        else                                 LIM_MINREV = max(BASE_REV, CTL_VAL_MINREV);
+    end;
+
+    ON_MAXREV_E = (CTL_ON_MAXREV = 1);
+    if ON_MAXREV_E then do;
+        if POOL_FLAG = 1                then LIM_MAXREV = CTL_VAL_MAXREV;
+        else if CTL_MODE_MAXREV = "MIN" then LIM_MAXREV = min(BASE_REV, CTL_VAL_MAXREV);
+        else                                 LIM_MAXREV = max(BASE_REV, CTL_VAL_MAXREV);
+    end;
+
+    PEN_E = 0;
+    if POOL_FLAG = 1 and NEW_AE_FLAG = 1 and CTL_ON_PENNEW = 1 then PEN_E = CTL_VAL_PENNEW;
+    if POOL_FLAG = 1 and NEW_AE_FLAG = 0 and CTL_ON_PENCUR = 1 then PEN_E = CTL_VAL_PENCUR;
+
+    ON_SUP_E = (CTL_ON_SUP = 1);
+    if ON_SUP_E then LIM_SUP = max(SUP_CNT_TYPE, CTL_VAL_SUP);
+
+    ON_GEO0_E = (CTL_ON_GEO0 = 1);
+    if ON_GEO0_E then do;
+        if CTL_MODE_GEO0 = "BASE" then GEO0_LIMIT = AE_GEO0_MISMATCH + CTL_VAL_GEO0;
+        else                           GEO0_LIMIT = CTL_VAL_GEO0;
+    end;
+    ON_GEO1_E = (CTL_ON_GEO1 = 1);
+    if ON_GEO1_E then do;
+        if CTL_MODE_GEO1 = "BASE" then GEO1_LIMIT = AE_GEO1_MISMATCH + CTL_VAL_GEO1;
+        else                           GEO1_LIMIT = CTL_VAL_GEO1;
+    end;
+    ON_GEO2_E = (CTL_ON_GEO2 = 1);
+    if ON_GEO2_E then do;
+        if CTL_MODE_GEO2 = "BASE" then GEO2_LIMIT = AE_GEO2_MISMATCH + CTL_VAL_GEO2;
+        else                           GEO2_LIMIT = CTL_VAL_GEO2;
+    end;
+    ON_IND_E = (CTL_ON_IND = 1);
+    if ON_IND_E then do;
+        if CTL_MODE_IND = "BASE" then IND_LIMIT = AE_IND_MISMATCH + CTL_VAL_IND;
+        else                          IND_LIMIT = CTL_VAL_IND;
+    end;
+
+    drop CTL_:;
+run;
+
+proc sort data=work._P4_AE; by AE_EMPLOYEE_ID; run;
+
+data work.P4_AES;
+    set work._P4_AE;
+    AE_IDX = _N_;
+run;
+
+
+/* 4.3 CANDIDATE PAIRS                                          */
+/*     same segment AND                                         */
+/*       base AE : same GEO1 OR its own account                 */
+/*       pool AE : GEO0 + GEO1 + GEO2 all match                 */
+data work.P4_PAIRS;
+    set work.P4_ACCOUNTS;
+
+    do I = 1 to NAE;
+        set work.P4_AES(keep=AE_IDX AE_EMPLOYEE_ID ESEGN POOL_FLAG
+                             AE_GEO0 AE_GEO1 AE_GEO2 AE_SUBIND)
+            point=I nobs=NAE;
+
+        if not missing(ASEGN) and ASEGN = ESEGN then do;
+
+            IS_CURRENT = (HAS_BASE_AE = 1 and CURRENT_AE_ID = AE_EMPLOYEE_ID);
+            SAME_GEO0  = (not missing(ACCOUNT_GEO0) and not missing(AE_GEO0)
+                          and upcase(strip(ACCOUNT_GEO0)) = upcase(strip(AE_GEO0)));
+            SAME_GEO1  = (not missing(ACCOUNT_GEO1) and not missing(AE_GEO1)
+                          and upcase(strip(ACCOUNT_GEO1)) = upcase(strip(AE_GEO1)));
+            SAME_GEO2  = (not missing(ACCOUNT_GEO2) and not missing(AE_GEO2)
+                          and upcase(strip(ACCOUNT_GEO2)) = upcase(strip(AE_GEO2)));
+
+            if POOL_FLAG = 1 then ELIGIBLE = (SAME_GEO0 and SAME_GEO1 and SAME_GEO2);
+            else                  ELIGIBLE = (IS_CURRENT = 1 or SAME_GEO1 = 1);
+
+            if ELIGIBLE = 1 then do;
+                GEO1_FLAG = 1 - SAME_GEO1;
+                if missing(ACCOUNT_GEO1) or missing(AE_GEO1) then GEO1_FLAG = 0;
+
+                GEO0_FLAG = (not missing(ACCOUNT_GEO0) and not missing(AE_GEO0)
+                             and upcase(strip(ACCOUNT_GEO0)) ne upcase(strip(AE_GEO0)));
+                GEO2_FLAG = (not missing(ACCOUNT_GEO2) and not missing(AE_GEO2)
+                             and upcase(strip(ACCOUNT_GEO2)) ne upcase(strip(AE_GEO2)));
+                IND_FLAG  = (not missing(ACCOUNT_SUBIND) and not missing(AE_SUBIND)
+                             and upcase(strip(ACCOUNT_SUBIND)) ne upcase(strip(AE_SUBIND)));
+                output;
+            end;
+        end;
+    end;
+
+    keep ACCOUNT_IDX AE_IDX IS_CURRENT GEO0_FLAG GEO1_FLAG GEO2_FLAG IND_FLAG;
+run;
+
+
+/* 4.4 PAIR GUARD - EVERY BASELINE ASSIGNMENT MUST HAVE ITS PAIR */
+data _null_;
+    do until (E1);
+        set work.P4_ACCOUNTS(keep=HAS_BASE_AE) end=E1;
+        N_BASE + HAS_BASE_AE;
+    end;
+    do until (E2);
+        set work.P4_PAIRS(keep=IS_CURRENT) end=E2;
+        N_PAIR + IS_CURRENT;
+    end;
+    if N_BASE ne N_PAIR then do;
+        put "ERROR: baseline pairs missing (" N_PAIR "of " N_BASE ") - stopping.";
+        abort cancel;
+    end;
+    else put "NOTE: all " N_BASE "baseline assignments have their pair.";
+    stop;
+run;
+
+
+/* 4.5 SOLVE */
+%let SOLVE_STATUS = ;
+%let MAX_VIOL     = .;
+
+proc optmodel printlevel=0;
+
+    set <num> ACCOUNTS;
+    set <num> AES;
+    set <num> SEGS;
+    set <num,num> PAIRS;
+
+    num REV      {ACCOUNTS};
+    num HAS_BASE {ACCOUNTS};
+    num ASEGN    {ACCOUNTS};
+
+    num ESEGN      {AES};
+    num POOL       {AES};
+    num NEWF       {AES};
+    num BASE_COUNT {AES};
+    num PEN        {AES};
+    num ON_MAXCAP  {AES};  num LIM_MAXCAP  {AES};
+    num ON_MINACC  {AES};  num LIM_MINACC  {AES};
+    num ON_MINGAIN {AES};  num LIM_MINGAIN {AES};
+    num ON_MAXLOSS {AES};  num LIM_MAXLOSS {AES};
+    num ON_MINLOSS {AES};  num LIM_MINLOSS {AES};
+    num ON_MINREV  {AES};  num LIM_MINREV  {AES};
+    num ON_MAXREV  {AES};  num LIM_MAXREV  {AES};
+    num ON_SUP     {AES};  num LIM_SUP     {AES};
+    num ON_GEO0    {AES};  num GEO0_LIMIT  {AES};
+    num ON_GEO1    {AES};  num GEO1_LIMIT  {AES};
+    num ON_GEO2    {AES};  num GEO2_LIMIT  {AES};
+    num ON_IND     {AES};  num IND_LIMIT   {AES};
+
+    num ON_NEWAE  {SEGS};  num VAL_NEWAE  {SEGS};
+    num ON_MOVED  {SEGS};  num VAL_MOVED  {SEGS};
+
+    num IS_CURRENT {PAIRS};
+    num GEO0_FLAG  {PAIRS};
+    num GEO1_FLAG  {PAIRS};
+    num GEO2_FLAG  {PAIRS};
+    num IND_FLAG   {PAIRS};
+
+    read data work.P4_ACCOUNTS
+        into ACCOUNTS=[ACCOUNT_IDX] REV HAS_BASE=HAS_BASE_AE ASEGN;
+
+    read data work.P4_AES
+        into AES=[AE_IDX] ESEGN POOL=POOL_FLAG NEWF=NEW_AE_FLAG
+             BASE_COUNT PEN=PEN_E
+             ON_MAXCAP=ON_MAXCAP_E   LIM_MAXCAP
+             ON_MINACC=ON_MINACC_E   LIM_MINACC
+             ON_MINGAIN=ON_MINGAIN_E LIM_MINGAIN
+             ON_MAXLOSS=ON_MAXLOSS_E LIM_MAXLOSS
+             ON_MINLOSS=ON_MINLOSS_E LIM_MINLOSS
+             ON_MINREV=ON_MINREV_E   LIM_MINREV
+             ON_MAXREV=ON_MAXREV_E   LIM_MAXREV
+             ON_SUP=ON_SUP_E         LIM_SUP
+             ON_GEO0=ON_GEO0_E       GEO0_LIMIT
+             ON_GEO1=ON_GEO1_E       GEO1_LIMIT
+             ON_GEO2=ON_GEO2_E       GEO2_LIMIT
+             ON_IND=ON_IND_E         IND_LIMIT;
+
+    read data work.OPT_CONTROL_SEG
+        into SEGS=[SEGN]
+             ON_NEWAE=CTL_ON_NEWAE VAL_NEWAE=CTL_VAL_NEWAE
+             ON_MOVED=CTL_ON_MOVED VAL_MOVED=CTL_VAL_MOVED;
+
+    read data work.P4_PAIRS
+        into PAIRS=[ACCOUNT_IDX AE_IDX]
+             IS_CURRENT GEO0_FLAG GEO1_FLAG GEO2_FLAG IND_FLAG;
+
+    num NPAIR {e in AES} = sum {<a,(e)> in PAIRS} 1;
+
+    var ASSIGN {PAIRS} binary;
+    var USE    {AES}   binary;     /* 1 = AE used ; fixed 1 for base AEs */
+
+    impvar CNT    {e in AES} = sum {<a,(e)> in PAIRS} ASSIGN[a,e];
+    impvar REVE   {e in AES} = sum {<a,(e)> in PAIRS} REV[a] * ASSIGN[a,e];
+    impvar GAINED {e in AES} = sum {<a,(e)> in PAIRS: IS_CURRENT[a,e] = 0} ASSIGN[a,e];
+    impvar STAYED {e in AES} = sum {<a,(e)> in PAIRS: IS_CURRENT[a,e] = 1} ASSIGN[a,e];
+
+    /* GOAL - potential revenue minus penalties (penalty never reported) */
+    max GOAL = sum {<a,e> in PAIRS} REV[a] * ASSIGN[a,e]
+             - sum {e in AES: POOL[e] = 1} PEN[e] * USE[e];
+
+    con ONE_AE {a in ACCOUNTS}:
+        sum {<(a),e> in PAIRS} ASSIGN[a,e] <= 1;
+
+    con POOL_LINK_UB {e in AES: POOL[e] = 1 and NPAIR[e] > 0}:
+        CNT[e] <= NPAIR[e] * USE[e];
+    con POOL_LINK_LB {e in AES: POOL[e] = 1 and NPAIR[e] > 0}:
+        CNT[e] >= USE[e];
+
+    con C01_MAXCAP {e in AES: ON_MAXCAP[e] = 1}:
+        CNT[e] <= LIM_MAXCAP[e] * USE[e];
+    con C02_MINACC {e in AES: ON_MINACC[e] = 1}:
+        CNT[e] >= LIM_MINACC[e] * USE[e];
+    con C03_SUP {e in AES: ON_SUP[e] = 1}:
+        CNT[e] <= LIM_SUP[e] * USE[e];
+
+    con C04_MINGAIN {e in AES: ON_MINGAIN[e] = 1}:
+        GAINED[e] >= LIM_MINGAIN[e];
+    con C05_MAXLOSS {e in AES: ON_MAXLOSS[e] = 1}:
+        BASE_COUNT[e] - STAYED[e] <= LIM_MAXLOSS[e];
+    con C06_MINLOSS {e in AES: ON_MINLOSS[e] = 1}:
+        BASE_COUNT[e] - STAYED[e] >= LIM_MINLOSS[e];
+
+    con C07_MINREV {e in AES: ON_MINREV[e] = 1}:
+        REVE[e] >= LIM_MINREV[e] * USE[e];
+    con C08_MAXREV {e in AES: ON_MAXREV[e] = 1}:
+        REVE[e] <= LIM_MAXREV[e] * USE[e];
+
+    con C09_NEWAE {s in SEGS: ON_NEWAE[s] = 1}:
+        sum {e in AES: POOL[e] = 1 and NEWF[e] = 1 and ESEGN[e] = s} USE[e]
+            <= VAL_NEWAE[s];
+
+    con C12_GEO0 {e in AES: ON_GEO0[e] = 1}:
+        sum {<a,(e)> in PAIRS} GEO0_FLAG[a,e] * ASSIGN[a,e] <= GEO0_LIMIT[e];
+    con C13_GEO1 {e in AES: ON_GEO1[e] = 1}:
+        sum {<a,(e)> in PAIRS} GEO1_FLAG[a,e] * ASSIGN[a,e] <= GEO1_LIMIT[e];
+    con C14_GEO2 {e in AES: ON_GEO2[e] = 1}:
+        sum {<a,(e)> in PAIRS} GEO2_FLAG[a,e] * ASSIGN[a,e] <= GEO2_LIMIT[e];
+    con C15_IND {e in AES: ON_IND[e] = 1}:
+        sum {<a,(e)> in PAIRS} IND_FLAG[a,e] * ASSIGN[a,e] <= IND_LIMIT[e];
+
+    con C16_MOVED {s in SEGS: ON_MOVED[s] = 1}:
+        sum {<a,e> in PAIRS: ASEGN[a] = s and HAS_BASE[a] = 1
+                              and IS_CURRENT[a,e] = 0} ASSIGN[a,e]
+            <= VAL_MOVED[s];
+
+    for {e in AES: POOL[e] = 0} fix USE[e] = 1;
+    for {e in AES: POOL[e] = 1 and NPAIR[e] = 0} fix USE[e] = 0;
+    for {e in AES: POOL[e] = 1 and NPAIR[e] > 0} USE[e] = 0;
+    for {<a,e> in PAIRS} ASSIGN[a,e] = IS_CURRENT[a,e];
+
+    solve with milp / primalin maxtime=3600 relobjgap=0.005;
+
+    call symputx('SOLVE_STATUS', _SOLUTION_STATUS_);
+
+    num MAX_VIOL = max(0,
+        max {i in 1.._NCON_}
+            max(_CON_[i].lb - _CON_[i].body,
+                _CON_[i].body - _CON_[i].ub));
+    call symputx('MAX_VIOL', MAX_VIOL);
+
+    create data work.P4_SOLUTION
+        from [ACCOUNT_IDX AE_IDX] = {<a,e> in PAIRS: ASSIGN[a,e] > 0.5};
+quit;
+
+
+/* 4.6 RESULT: FEASIBLE OR INFEASIBLE */
+data work.P4_VERDICT;
+    length SOLVER_STATUS $30 VERDICT $12;
+
+    SOLVER_STATUS = "&SOLVE_STATUS";
+    MAX_VIOLATION = input("&MAX_VIOL", ?? best32.);
+
+    S     = upcase(SOLVER_STATUS);
+    VALID = (not missing(MAX_VIOLATION) and MAX_VIOLATION <= 1e-6);
+
+    if VALID and (S =: "OPTIMAL"
+                  or (index(S, "LIM") and not index(S, "INFEAS")))
+        then VERDICT = "FEASIBLE";
+    else VERDICT = "INFEASIBLE";
+
+    put " ";
+    put "==================================================";
+    put "  OPTIMISATION: " VERDICT;
+    put "==================================================";
+    put " ";
+
+    keep VERDICT SOLVER_STATUS;
+run;
+
+title "PART 4 - OPTIMISATION RESULT";
+proc print data=work.P4_VERDICT noobs; run;
+title;
+
+
+
+
+/*==============================================================*/
+/* PART 5 - REBUILD THE THREE TABLES FOR THIS VERSION (V18)     */
+/*==============================================================*/
+
+options obs=max replace nosyntaxcheck;
+%let syscc=0;
+
+data _null_;
+    set work.P4_VERDICT;
+    if VERDICT ne "FEASIBLE" then do;
+        put "ERROR: optimisation is INFEASIBLE - Part 5 stopped.";
+        abort cancel;
+    end;
+run;
+
+
+/* 5.1 OPTIMISED AE FOR EACH ACCOUNT */
+proc sort data=work.P4_SOLUTION out=work._P5_SOL; by ACCOUNT_IDX; run;
+
+data work._P5_NA;
+    merge work.P4_ACCOUNTS(keep=ACCOUNT_IDX RESUP_KEY in=A) work._P5_SOL;
+    by ACCOUNT_IDX;
+    if A;
+run;
+
+proc sort data=work._P5_NA; by AE_IDX; run;
+
+data work._P5_NA;
+    merge work._P5_NA(in=A) work.P4_AES(keep=AE_IDX AE_EMPLOYEE_ID);
+    by AE_IDX;
+    if A;
+run;
+
+proc sort data=work._P5_NA; by AE_EMPLOYEE_ID; run;
+
+data work._P5_NA;
+    merge work._P5_NA(in=A) work.AE_LOOKUP;
+    by AE_EMPLOYEE_ID;
+    if A;
+    if missing(AE_EMPLOYEE_ID) then
+        call missing(AE, AE_SEGMENT, AE_CATEGORY, AE_GEO0, AE_GEO1, AE_GEO2, AE_SUBIND);
+run;
+
+proc sort data=work._P5_NA
+          out=work.P5_NEW_AE(keep=RESUP_KEY AE_EMPLOYEE_ID AE AE_SEGMENT AE_CATEGORY
+                                  AE_GEO0 AE_GEO1 AE_GEO2 AE_SUBIND);
+    by RESUP_KEY;
+run;
+
+
+/* 5.2 ACCOUNT TABLE - THIS VERSION */
+proc sort data=work.OPT_ACCOUNT_VERSIONS
+          out=work.P5_BASE(where=(VERSION=0));
+    by RESUP_KEY;
+run;
+
+data work.P5_ACCOUNT(drop=BASE_AE_ID)
+     work.P5_LOSS_SRC(keep=BASE_AE_ID);
+    length STATUS $16 BASE_AE_ID $32;
+    merge work.P5_BASE(in=B
+                       drop=AE AE_EMPLOYEE_ID AE_SEGMENT AE_CATEGORY
+                            AE_GEO0 AE_GEO1 AE_GEO2 AE_SUBIND
+                            GEO0_MISMATCH GEO1_MISMATCH GEO2_MISMATCH IND_MISMATCH
+                            ASSIGNED_POTENTIAL_REVENUE TYPE_CHECK_OK STATUS)
+          work.P5_NEW_AE;
+    by RESUP_KEY;
+    if B;
+
+    VERSION       = &VERSION;
+    SCENARIO_NAME = "&SCENARIO_NAME";
+    BASE_AE_ID    = CURRENT_AE_ID;
+
+    if missing(AE_EMPLOYEE_ID) then do;
+        GEO0_MISMATCH = .; GEO1_MISMATCH = .;
+        GEO2_MISMATCH = .; IND_MISMATCH  = .;
+        ASSIGNED_POTENTIAL_REVENUE = 0;
+        TYPE_CHECK_OK = .;
+    end;
+    else do;
+        GEO0_MISMATCH = (not missing(ACCOUNT_GEO0) and not missing(AE_GEO0)
+                         and upcase(strip(ACCOUNT_GEO0)) ne upcase(strip(AE_GEO0)));
+        GEO1_MISMATCH = (not missing(ACCOUNT_GEO1) and not missing(AE_GEO1)
+                         and upcase(strip(ACCOUNT_GEO1)) ne upcase(strip(AE_GEO1)));
+        GEO2_MISMATCH = (not missing(ACCOUNT_GEO2) and not missing(AE_GEO2)
+                         and upcase(strip(ACCOUNT_GEO2)) ne upcase(strip(AE_GEO2)));
+        IND_MISMATCH  = (not missing(ACCOUNT_SUBIND) and not missing(AE_SUBIND)
+                         and upcase(strip(ACCOUNT_SUBIND)) ne upcase(strip(AE_SUBIND)));
+        ASSIGNED_POTENTIAL_REVENUE = coalesce(POTENTIAL_REVENUE_NUM, 0);
+        TYPE_CHECK_OK = (AE_SEGMENT = SEGMENT);
+    end;
+
+    if missing(CURRENT_AE_ID) and not missing(AE_EMPLOYEE_ID)      then STATUS = "ADDED";
+    else if not missing(CURRENT_AE_ID) and missing(AE_EMPLOYEE_ID) then STATUS = "LOST";
+    else if missing(CURRENT_AE_ID) and missing(AE_EMPLOYEE_ID)     then STATUS = "STILL UNASSIGNED";
+    else if CURRENT_AE_ID = AE_EMPLOYEE_ID                         then STATUS = "STAYED";
+    else                                                                STATUS = "MOVED";
+
+    output work.P5_ACCOUNT;
+    if STATUS in ("LOST", "MOVED") and not missing(BASE_AE_ID)
+        then output work.P5_LOSS_SRC;
+run;
+
+
+/* 5.3 AE ROLLUP */
+proc summary data=work.P5_ACCOUNT nway;
+    class AE_EMPLOYEE_ID;
+    where not missing(AE_EMPLOYEE_ID);
+    var ASSIGNED_POTENTIAL_REVENUE
+        GEO0_MISMATCH GEO1_MISMATCH GEO2_MISMATCH IND_MISMATCH;
+    output out=work.P5_AE_METRICS(drop=_TYPE_ _FREQ_)
+        n(ASSIGNED_POTENTIAL_REVENUE)   = AE_ACCOUNT_COUNT
+        sum(ASSIGNED_POTENTIAL_REVENUE) = AE_POTENTIAL_REVENUE
+        sum(GEO0_MISMATCH)              = AE_GEO0_MISMATCH
+        sum(GEO1_MISMATCH)              = AE_GEO1_MISMATCH
+        sum(GEO2_MISMATCH)              = AE_GEO2_MISMATCH
+        sum(IND_MISMATCH)               = AE_IND_MISMATCH;
+run;
+
+
+/* 5.4 GAINED / STAYED - COUNTED AGAINST THE NEW AE */
+data work.P5_MOVE_NEW;
+    set work.P5_ACCOUNT;
+    where not missing(AE_EMPLOYEE_ID);
+    GAINED = (STATUS in ("ADDED", "MOVED"));
+    STAYED = (STATUS = "STAYED");
+    keep AE_EMPLOYEE_ID GAINED STAYED;
+run;
+
+proc summary data=work.P5_MOVE_NEW nway;
+    class AE_EMPLOYEE_ID;
+    var GAINED STAYED;
+    output out=work.P5_GAIN(drop=_TYPE_ _FREQ_)
+        sum(GAINED) = ACCOUNTS_GAINED_AE
+        sum(STAYED) = ACCOUNTS_STAYED_SAME;
+run;
+
+
+/* 5.5 LOST - COUNTED AGAINST THE BASELINE AE (moved away + lost) */
+proc sort data=work.P5_LOSS_SRC; by BASE_AE_ID; run;
+
+data work.P5_LOSS;
+    length AE_EMPLOYEE_ID $32;
+    set work.P5_LOSS_SRC;
+    by BASE_AE_ID;
+    if first.BASE_AE_ID then ACCOUNTS_LOST_AE = 0;
+    ACCOUNTS_LOST_AE + 1;
+    if last.BASE_AE_ID then do;
+        AE_EMPLOYEE_ID = BASE_AE_ID;
+        output;
+    end;
+    keep AE_EMPLOYEE_ID ACCOUNTS_LOST_AE;
+run;
+
+
+/* 5.6 LIMITS APPLIED TO EACH AE (from Part 4) */
+data work.P5_LIMITS;
+    set work.P4_AES(keep=AE_EMPLOYEE_ID
+                         ON_MAXCAP_E ON_MINACC_E ON_MINGAIN_E ON_MAXLOSS_E
+                         ON_MINLOSS_E ON_MINREV_E ON_MAXREV_E ON_SUP_E
+                         ON_GEO0_E ON_GEO1_E ON_GEO2_E ON_IND_E
+                         LIM_MAXCAP LIM_MINACC LIM_MINGAIN LIM_MAXLOSS
+                         LIM_MINLOSS LIM_MINREV LIM_MAXREV LIM_SUP
+                         GEO0_LIMIT GEO1_LIMIT GEO2_LIMIT IND_LIMIT PEN_E);
+run;
+
+proc sort data=work.P5_LIMITS; by AE_EMPLOYEE_ID; run;
+
+
+/* 5.7 AE TABLE - THIS VERSION (every AE in the prep) */
+proc sort data=work.OPT_AE_VERSIONS
+          out=work.P5_AE_BASE(where=(VERSION=0)
+              drop=AE_ACCOUNT_COUNT AE_POTENTIAL_REVENUE
+                   AE_GEO0_MISMATCH AE_GEO1_MISMATCH
+                   AE_GEO2_MISMATCH AE_IND_MISMATCH
+                   ACCOUNTS_GAINED_AE ACCOUNTS_LOST_AE ACCOUNTS_STAYED_SAME
+                   NET_CHANGE USED_FLAG POOL_USED_FLAG HIRE_FLAG
+                   CAPACITY_USE_PCT AT_CAPACITY_FLAG AE_OUTCOME);
+    by AE_EMPLOYEE_ID;
+run;
+
+data work.P5_AE;
+    length VERSION 8 SCENARIO_NAME $40 AE_OUTCOME $30;
+    merge work.P5_AE_BASE(in=A)
+          work.P5_AE_METRICS
+          work.P5_GAIN
+          work.P5_LOSS
+          work.P5_LIMITS(in=LM);
+    by AE_EMPLOYEE_ID;
+    if A;
+
+    LIMITS_FOUND = LM;
+
+    VERSION       = &VERSION;
+    SCENARIO_NAME = "&SCENARIO_NAME";
+
+    AE_ACCOUNT_COUNT     = coalesce(AE_ACCOUNT_COUNT, 0);
+    AE_POTENTIAL_REVENUE = coalesce(AE_POTENTIAL_REVENUE, 0);
+    AE_GEO0_MISMATCH     = coalesce(AE_GEO0_MISMATCH, 0);
+    AE_GEO1_MISMATCH     = coalesce(AE_GEO1_MISMATCH, 0);
+    AE_GEO2_MISMATCH     = coalesce(AE_GEO2_MISMATCH, 0);
+    AE_IND_MISMATCH      = coalesce(AE_IND_MISMATCH, 0);
+    ACCOUNTS_GAINED_AE   = coalesce(ACCOUNTS_GAINED_AE, 0);
+    ACCOUNTS_LOST_AE     = coalesce(ACCOUNTS_LOST_AE, 0);
+    ACCOUNTS_STAYED_SAME = coalesce(ACCOUNTS_STAYED_SAME, 0);
+
+    NET_CHANGE     = ACCOUNTS_GAINED_AE - ACCOUNTS_LOST_AE;
+    USED_FLAG      = (AE_ACCOUNT_COUNT > 0);
+    POOL_USED_FLAG = (POOL_FLAG = 1 and USED_FLAG = 1);
+    HIRE_FLAG      = (POOL_USED_FLAG = 1 and NEW_AE_FLAG = 1);
+
+    if ON_MAXCAP_E = 1 and LIM_MAXCAP > 0 then do;
+        CAPACITY_USE_PCT = AE_ACCOUNT_COUNT / LIM_MAXCAP;
+        AT_CAPACITY_FLAG = (AE_ACCOUNT_COUNT >= LIM_MAXCAP);
+    end;
+    else do;
+        CAPACITY_USE_PCT = .;
+        AT_CAPACITY_FLAG = .;
+    end;
+    format CAPACITY_USE_PCT percent8.1;
+
+    if POOL_FLAG = 1 and NEW_AE_FLAG = 1 then do;
+        if USED_FLAG = 1 then AE_OUTCOME = "NEW AE - USED (HIRE)";
+        else                  AE_OUTCOME = "NEW AE - NOT USED";
+    end;
+    else if POOL_FLAG = 1 then do;
+        if USED_FLAG = 1 then AE_OUTCOME = "CURRENT AE NO ACC - USED";
+        else                  AE_OUTCOME = "CURRENT AE NO ACC - NOT USED";
+    end;
+    else if AE_ACCOUNT_COUNT = 0 then AE_OUTCOME = "BASELINE AE - EMPTIED";
+    else if ACCOUNTS_GAINED_AE > 0 and ACCOUNTS_LOST_AE > 0
+                                  then AE_OUTCOME = "BASELINE AE - GAINED AND LOST";
+    else if ACCOUNTS_GAINED_AE > 0 then AE_OUTCOME = "BASELINE AE - GAINED";
+    else if ACCOUNTS_LOST_AE   > 0 then AE_OUTCOME = "BASELINE AE - LOST";
+    else                                AE_OUTCOME = "BASELINE AE - UNCHANGED";
+run;
+
+data _null_;
+    set work.P5_AE end=LAST;
+    retain N_BAD 0;
+    if LIMITS_FOUND = 0 or missing(ON_MAXCAP_E) then N_BAD + 1;
+    if LAST then do;
+        if N_BAD > 0 then do;
+            put "ERROR: " N_BAD "AEs have no limits attached - Part 5 stopped.";
+            abort cancel;
+        end;
+        else put "NOTE: limits attached to every AE.";
+    end;
+run;
+
+
+/* 5.8 KPI TABLE - THIS VERSION (revenue only, never the penalty) */
+%KPI_BUILD(acc=work.P5_ACCOUNT, ae=work.P5_AE,
+           out=work.P5_KPI_LONG, version=&VERSION, scenario=&SCENARIO_NAME)
+
+proc sort data=work.P5_KPI_LONG out=work._P5K; by KSEG; run;
+
+data work.P5_KPI;
+    length VERSION 8 SCENARIO_NAME $40 SEGMENT_ORD 8 SEGMENT $16 KSEG $4
+           SOLVER_STATUS $30 CONSTRAINT_SUMMARY $2000;
+    merge work._P5K(in=K) work.OPT_SETTINGS_SUMMARY;
+    by KSEG;
+    if K;
+    SOLVER_STATUS = "&SOLVE_STATUS";
+    label SOLVER_STATUS      = "Settings - Solver status"
+          CONSTRAINT_SUMMARY = "Settings - Constraint summary";
+run;
+
+proc sort data=work.P5_KPI; by SEGMENT_ORD; run;
+
+
+/* 5.9 VERTICAL KPI PRINT - BASELINE vs THIS VERSION (print only) */
+data work._P5V;
+    length COLKEY $4;
+    set work.OPT_KPI_LONG(in=B) work.P5_KPI_LONG;
+    if B then COLKEY = "BASE";
+    else      COLKEY = "OPT";
+run;
+
+proc sort data=work._P5V; by SEGMENT_ORD KSEG COLKEY; run;
+
+proc transpose data=work._P5V out=work._P5V_L(rename=(COL1=VALUE))
+               name=KPI label=KPI_LABEL;
+    by SEGMENT_ORD KSEG COLKEY;
+    var TOTAL_ACCOUNTS -- TYPE_CHECK_FAILS;
+run;
+
+proc sort data=work._P5V_L; by KPI; run;
+
+data work._P5V_L;
+    merge work._P5V_L(in=V) work.KPI_DICT_K(keep=KPI KPI_ORD KPI_GROUP);
+    by KPI;
+    if V;
+run;
+
+proc sort data=work._P5V_L; by KPI_ORD KPI_GROUP KPI KPI_LABEL SEGMENT_ORD KSEG COLKEY; run;
+
+proc transpose data=work._P5V_L out=work.P5_KPI_PRINT(drop=_NAME_);
+    by KPI_ORD KPI_GROUP KPI KPI_LABEL SEGMENT_ORD KSEG;
+    id COLKEY;
+    var VALUE;
+run;
+
+data work.P5_KPI_PRINT;
+    set work.P5_KPI_PRINT;
+    CHANGE = OPT - BASE;
+run;
+
+title "PART 5 - KPIs - BASELINE vs VERSION &VERSION (BY SEGMENT)";
+proc print data=work.P5_KPI_PRINT noobs;
+    var KPI_GROUP KPI KPI_LABEL KSEG BASE OPT CHANGE;
+    format BASE OPT CHANGE best14.;
+run;
+
+title "PART 5 - VERSION &VERSION - POOL AEs USED (NEW AEs = HIRES, CURRENT AEs WITH NO ACCOUNTS)";
+proc print data=work.P5_AE(where=(POOL_USED_FLAG = 1)) noobs;
+    var SEG AE_OUTCOME AE_EMPLOYEE_ID AE_NAME AE_GEO1 AE_GEO2
+        AE_ACCOUNT_COUNT AE_POTENTIAL_REVENUE LIM_MAXCAP PEN_E;
+    format AE_POTENTIAL_REVENUE comma20.;
+run;
+
+title "PART 5 - VERSION &VERSION - UNASSIGNED ACCOUNTS BY SEGMENT AND GEO1";
+proc freq data=work.P5_ACCOUNT order=freq;
+    where missing(AE_EMPLOYEE_ID);
+    tables SEG * ACCOUNT_GEO1 / list nocum nopercent;
+run;
+title;
+
+
+/* 5.10 VALIDATION */
+
+/* a) per segment: moved cap, new AE cap, type check */
+data work._P5_SA;
+    set work.P5_ACCOUNT(keep=SEG STATUS TYPE_CHECK_OK);
+    N_MOVED     = (STATUS = "MOVED");
+    N_TYPE_FAIL = (TYPE_CHECK_OK = 0);
+run;
+
+proc summary data=work._P5_SA nway;
+    class SEG;
+    var N_MOVED N_TYPE_FAIL;
+    output out=work._P5_SA2(drop=_TYPE_ _FREQ_) sum=;
+run;
+
+proc summary data=work.P5_AE nway;
+    class SEG;
+    var HIRE_FLAG;
+    output out=work._P5_SE(drop=_TYPE_ _FREQ_) sum=N_NEW_USED;
+run;
+
+data work.P5_SEG_CHECK;
+    merge work._P5_SA2 work._P5_SE
+          work.OPT_CONTROL_SEG(keep=SEG CTL_ON_MOVED CTL_VAL_MOVED
+                                    CTL_ON_NEWAE CTL_VAL_NEWAE);
+    by SEG;
+    MOVED_OK = not (CTL_ON_MOVED = 1 and N_MOVED    > CTL_VAL_MOVED);
+    NEWAE_OK = not (CTL_ON_NEWAE = 1 and N_NEW_USED > CTL_VAL_NEWAE);
+    TYPE_OK  = (coalesce(N_TYPE_FAIL, 0) = 0);
+run;
+
+/* b) every AE within every active limit */
+data work.P5_LIMIT_BREACH;
+    set work.P5_AE;
+
+    LOSS   = ACCOUNTS_LOST_AE;
+    ACTIVE = (POOL_FLAG = 0 or USED_FLAG = 1);
+
+    B_MAXCAP  = (ON_MAXCAP_E  = 1 and AE_ACCOUNT_COUNT > LIM_MAXCAP);
+    B_MINACC  = (ON_MINACC_E  = 1 and ACTIVE and AE_ACCOUNT_COUNT < LIM_MINACC);
+    B_MINGAIN = (ON_MINGAIN_E = 1 and ACCOUNTS_GAINED_AE < LIM_MINGAIN);
+    B_MAXLOSS = (ON_MAXLOSS_E = 1 and LOSS > LIM_MAXLOSS);
+    B_MINLOSS = (ON_MINLOSS_E = 1 and LOSS < LIM_MINLOSS);
+    B_MINREV  = (ON_MINREV_E  = 1 and ACTIVE and AE_POTENTIAL_REVENUE < LIM_MINREV - 1e-6);
+    B_MAXREV  = (ON_MAXREV_E  = 1 and AE_POTENTIAL_REVENUE > LIM_MAXREV + 1e-6);
+    B_SUP     = (ON_SUP_E     = 1 and AE_ACCOUNT_COUNT > LIM_SUP);
+    B_GEO0    = (ON_GEO0_E    = 1 and AE_GEO0_MISMATCH > GEO0_LIMIT);
+    B_GEO1    = (ON_GEO1_E    = 1 and AE_GEO1_MISMATCH > GEO1_LIMIT);
+    B_GEO2    = (ON_GEO2_E    = 1 and AE_GEO2_MISMATCH > GEO2_LIMIT);
+    B_IND     = (ON_IND_E     = 1 and AE_IND_MISMATCH  > IND_LIMIT);
+
+    ANY_BREACH = max(B_MAXCAP, B_MINACC, B_MINGAIN, B_MAXLOSS, B_MINLOSS,
+                     B_MINREV, B_MAXREV, B_SUP, B_GEO0, B_GEO1, B_GEO2, B_IND);
+    if ANY_BREACH = 1;
+
+    keep SEG AE_EMPLOYEE_ID AE_NAME POOL_FLAG NEW_AE_FLAG USED_FLAG
+         AE_ACCOUNT_COUNT LIM_MAXCAP LIM_MINACC LIM_SUP
+         ACCOUNTS_GAINED_AE LOSS AE_POTENTIAL_REVENUE LIM_MINREV LIM_MAXREV
+         AE_GEO0_MISMATCH GEO0_LIMIT AE_GEO1_MISMATCH GEO1_LIMIT
+         AE_GEO2_MISMATCH GEO2_LIMIT AE_IND_MISMATCH IND_LIMIT
+         B_MAXCAP B_MINACC B_MINGAIN B_MAXLOSS B_MINLOSS
+         B_MINREV B_MAXREV B_SUP B_GEO0 B_GEO1 B_GEO2 B_IND;
+run;
+
+title "PART 5 - AEs BREACHING LIMITS (SHOULD BE EMPTY)";
+proc print data=work.P5_LIMIT_BREACH noobs; run;
+title;
+
+/* c) segment rows must add up to ALL for every count KPI */
+proc transpose data=work.P5_KPI_LONG out=work._P5_SC(rename=(COL1=VALUE)) name=KPI;
+    by SEGMENT_ORD KSEG;
+    var TOTAL_ACCOUNTS -- TYPE_CHECK_FAILS;
+run;
+
+proc sort data=work._P5_SC; by KPI; run;
+
+data work.P5_SPLIT_CHECK;
+    merge work._P5_SC(in=S) work.KPI_DICT_K(in=D keep=KPI ADD where=(ADD = 1));
+    by KPI;
+    if S and D;
+    retain SEG_SUM ALL_VALUE;
+    if first.KPI then do; SEG_SUM = 0; ALL_VALUE = 0; end;
+    if KSEG = "ALL" then ALL_VALUE = coalesce(VALUE, 0);
+    else                 SEG_SUM   = SEG_SUM + coalesce(VALUE, 0);
+    if last.KPI then do;
+        ADD_OK = (abs(SEG_SUM - ALL_VALUE) <= 0.01);
+        output;
+    end;
+    keep KPI SEG_SUM ALL_VALUE ADD_OK;
+run;
+
+title "PART 5 - KPIs WHERE SEGMENT ROWS DO NOT ADD UP TO ALL (SHOULD BE EMPTY)";
+proc print data=work.P5_SPLIT_CHECK(where=(ADD_OK = 0)) noobs; run;
+title;
+
+/* d) overall result - Part 6 reads this */
+proc summary data=work.P5_SEG_CHECK;
+    var MOVED_OK NEWAE_OK TYPE_OK;
+    output out=work._P5_SEGMIN(drop=_TYPE_ _FREQ_) min=;
+run;
+
+proc summary data=work.P5_SPLIT_CHECK;
+    var ADD_OK;
+    output out=work._P5_SPLITMIN(drop=_TYPE_ _FREQ_) min=SPLIT_OK;
+run;
+
+data work.P5_CHECK;
+    length RESULT $10;
+    if 0 then set work.P5_LIMIT_BREACH nobs=NB;
+    set work.P5_KPI_LONG(where=(KSEG = "ALL"));
+    set work._P5_SEGMIN;
+    set work._P5_SPLITMIN;
+
+    STATUS_OK = (sum(MOV_STAYED, MOV_MOVED, MOV_LOST, MOV_ADDED,
+                     MOV_STILL_UNASSIGNED) = TOTAL_ACCOUNTS);
+    N_BREACH  = NB;
+
+    if STATUS_OK = 1 and MOVED_OK = 1 and NEWAE_OK = 1 and TYPE_OK = 1
+       and SPLIT_OK = 1 and N_BREACH = 0 then RESULT = "PASSED";
+    else RESULT = "FAILED";
+
+    keep RESULT STATUS_OK MOVED_OK NEWAE_OK TYPE_OK SPLIT_OK N_BREACH;
+run;
+
+title "PART 5 - VALIDATION BY SEGMENT (ALL _OK FLAGS SHOULD BE 1)";
+proc print data=work.P5_SEG_CHECK noobs;
+    var SEG N_MOVED N_NEW_USED N_TYPE_FAIL MOVED_OK NEWAE_OK TYPE_OK;
+run;
+title "PART 5 - VALIDATION RESULT (MUST BE PASSED)";
+proc print data=work.P5_CHECK noobs;
+    var RESULT STATUS_OK MOVED_OK NEWAE_OK TYPE_OK SPLIT_OK N_BREACH;
+run;
+title;
+
+
+
+
+/*==============================================================*/
+/* PART 6 - APPEND THIS VERSION TO THE MASTER TABLES (V18)      */
+/*==============================================================*/
+
+options obs=max replace nosyntaxcheck;
+%let syscc=0;
+
+
+/* 6.A OPTIMISED AE BLOCK ON THE ACCOUNT TABLE                  */
+/*     internal AE columns -> OPTIMISED_AE_*                    */
+/*     V0 = blank (no optimisation) ; V1+ = solver's AE         */
+/*     V0 mismatch flags / revenue stay measured on CURRENT_AE  */
+%macro ACC_OUT(in=, out=);
+    data &out;
+        length OPTIMISED_AE_ID $32 OPTIMISED_AE_NAME $60
+               OPTIMISED_AE_TYPE $16 OPTIMISED_AE_CATEGORY $30
+               OPTIMISED_AE_GEO0 OPTIMISED_AE_GEO1 OPTIMISED_AE_GEO2
+               OPTIMISED_AE_SUBIND $60;
+        set &in;
+        if VERSION = 0 then
+            call missing(OPTIMISED_AE_ID, OPTIMISED_AE_NAME, OPTIMISED_AE_TYPE,
+                         OPTIMISED_AE_CATEGORY, OPTIMISED_AE_GEO0, OPTIMISED_AE_GEO1,
+                         OPTIMISED_AE_GEO2, OPTIMISED_AE_SUBIND);
+        else do;
+            OPTIMISED_AE_ID       = AE_EMPLOYEE_ID;
+            OPTIMISED_AE_NAME     = AE;
+            OPTIMISED_AE_TYPE     = AE_SEGMENT;
+            OPTIMISED_AE_CATEGORY = AE_CATEGORY;
+            OPTIMISED_AE_GEO0     = AE_GEO0;
+            OPTIMISED_AE_GEO1     = AE_GEO1;
+            OPTIMISED_AE_GEO2     = AE_GEO2;
+            OPTIMISED_AE_SUBIND   = AE_SUBIND;
+        end;
+        label OPTIMISED_AE_ID       = "Optimised AE - ID (blank at baseline)"
+              OPTIMISED_AE_NAME     = "Optimised AE - name"
+              OPTIMISED_AE_TYPE     = "Optimised AE - type"
+              OPTIMISED_AE_CATEGORY = "Optimised AE - category"
+              OPTIMISED_AE_GEO0     = "Optimised AE - GEO0"
+              OPTIMISED_AE_GEO1     = "Optimised AE - GEO1"
+              OPTIMISED_AE_GEO2     = "Optimised AE - GEO2"
+              OPTIMISED_AE_SUBIND   = "Optimised AE - sub-industry";
+        drop AE_EMPLOYEE_ID AE AE_SEGMENT AE_CATEGORY
+             AE_GEO0 AE_GEO1 AE_GEO2 AE_SUBIND;
+    run;
+%mend ACC_OUT;
+
+
+/* 6.0 GUARD - ONLY APPEND A FEASIBLE, VALIDATED SOLUTION */
+data _null_;
+    if not exist("WORK.P5_CHECK") then do;
+        put "ERROR: WORK.P5_CHECK not found - run Part 5 first. Part 6 stopped.";
+        abort cancel;
+    end;
+run;
+
+data _null_;
+    set work.P4_VERDICT;
+    set work.P5_CHECK;
+    if VERDICT ne "FEASIBLE" then do;
+        put "ERROR: optimisation is INFEASIBLE - Part 6 stopped.";
+        abort cancel;
+    end;
+    if RESULT ne "PASSED" then do;
+        put "ERROR: Part 5 check " RESULT "- Part 6 stopped. See the Part 5 checks.";
+        abort cancel;
+    end;
+    put "NOTE: Part 5 check PASSED - appending to &TABLE_SUFFIX masters.";
+run;
+
+
+/* 6.1 DO THE SAVED MASTERS EXIST, IN THE V18 LAYOUT? */
+data _null_;
+    MASTER_EXISTS = 0;
+    if exist("GCS.OPT_ACCOUNT_VERSIONS_&TABLE_SUFFIX")
+       and exist("GCS.OPT_AE_VERSIONS_&TABLE_SUFFIX")
+       and exist("GCS.OPT_KPI_SUMMARY_&TABLE_SUFFIX") then do;
+        D1 = open("GCS.OPT_KPI_SUMMARY_&TABLE_SUFFIX");
+        D2 = open("GCS.OPT_ACCOUNT_VERSIONS_&TABLE_SUFFIX");
+        if D1 > 0 and D2 > 0 then do;
+            if varnum(D1, "MOV_STAYED") > 0 and varnum(D2, "OPTIMISED_AE_ID") > 0
+                then MASTER_EXISTS = 1;
+            else do;
+                put "WARNING: saved &TABLE_SUFFIX tables are an older layout.";
+                put "WARNING: masters restart from the baseline - rerun any other versions you need.";
+            end;
+        end;
+        if D1 > 0 then RC = close(D1);
+        if D2 > 0 then RC = close(D2);
+    end;
+    call symputx("MASTER_EXISTS", MASTER_EXISTS);
+    put "NOTE: MASTER_EXISTS = " MASTER_EXISTS;
+run;
+
+
+/* 6.2 SEED THE MASTERS - saved copy if it exists, else baseline */
+%if &MASTER_EXISTS = 1 %then %do;
+    data work.MASTER_ACCOUNT; set GCS.OPT_ACCOUNT_VERSIONS_&TABLE_SUFFIX; run;
+    data work.MASTER_AE;      set GCS.OPT_AE_VERSIONS_&TABLE_SUFFIX;      run;
+    data work.MASTER_KPI;     set GCS.OPT_KPI_SUMMARY_&TABLE_SUFFIX;      run;
+%end;
+%else %do;
+    %ACC_OUT(in=work.OPT_ACCOUNT_VERSIONS, out=work.MASTER_ACCOUNT)
+    data work.MASTER_AE;      set work.OPT_AE_VERSIONS;      run;
+    data work.MASTER_KPI;     set work.OPT_KPI_SUMMARY;      run;
+%end;
+
+
+/* 6.3 VERSION 0 FRESH COPY WINS ; DROP THIS VERSION ; APPEND IT */
+%ACC_OUT(in=work.OPT_ACCOUNT_VERSIONS(where=(VERSION = 0)), out=work._P6_ACC_V0)
+%ACC_OUT(in=work.P5_ACCOUNT,                                out=work._P6_ACC_VN)
+
+data work.MASTER_ACCOUNT;
+    set work.MASTER_ACCOUNT(where=(VERSION not in (0, &VERSION)))
+        work._P6_ACC_V0
+        work._P6_ACC_VN;
+run;
+
+data work.MASTER_AE;
+    set work.MASTER_AE(where=(VERSION not in (0, &VERSION)))
+        work.OPT_AE_VERSIONS(where=(VERSION = 0))
+        work.P5_AE(drop=LIMITS_FOUND
+                        ON_MAXCAP_E ON_MINACC_E ON_MINGAIN_E ON_MAXLOSS_E
+                        ON_MINLOSS_E ON_MINREV_E ON_MAXREV_E ON_SUP_E
+                        ON_GEO0_E ON_GEO1_E ON_GEO2_E ON_IND_E);
+run;
+
+data work.MASTER_KPI;
+    set work.MASTER_KPI(where=(VERSION not in (0, &VERSION)))
+        work.OPT_KPI_SUMMARY
+        work.P5_KPI;
+run;
+
+proc sort data=work.MASTER_KPI; by VERSION SEGMENT_ORD; run;
+
+
+/* 6.4 ROWS PER VERSION - KPI_ROWS MUST BE 5 FOR EVERY VERSION */
+proc summary data=work.MASTER_ACCOUNT nway;
+    class VERSION;
+    output out=work._R_ACC(drop=_TYPE_ rename=(_FREQ_=ACCOUNT_ROWS));
+run;
+proc summary data=work.MASTER_AE nway;
+    class VERSION;
+    output out=work._R_AE(drop=_TYPE_ rename=(_FREQ_=AE_ROWS));
+run;
+proc summary data=work.MASTER_KPI nway;
+    class VERSION SCENARIO_NAME;
+    output out=work._R_KPI(drop=_TYPE_ rename=(_FREQ_=KPI_ROWS));
+run;
+
+data work.P6_ROWS;
+    merge work._R_ACC work._R_AE work._R_KPI;
+    by VERSION;
+run;
+
+title "PART 6 - ROWS PER VERSION IN THE &TABLE_SUFFIX MASTERS (KPI_ROWS = 5)";
+proc print data=work.P6_ROWS noobs;
+    var VERSION SCENARIO_NAME ACCOUNT_ROWS AE_ROWS KPI_ROWS;
+    format ACCOUNT_ROWS AE_ROWS comma10.;
+run;
+title;
+
+/* optimised AE filled check - V0 must be 0, V1+ = assigned accounts */
+proc sql;
+    title "PART 6 - OPTIMISED AE FILLED BY VERSION (V0 = 0)";
+    select VERSION,
+           count(*)                                as ACCOUNTS,
+           sum(not missing(CURRENT_AE_ID))         as WITH_CURRENT_AE,
+           sum(not missing(OPTIMISED_AE_ID))       as WITH_OPTIMISED_AE
+    from work.MASTER_ACCOUNT
+    group by VERSION
+    order by VERSION;
+quit;
+title;
+
+
+/* 6.5 DUPLICATE KEY CHECK - STOPS BEFORE PROMOTING IF ANY */
+proc sort data=work.MASTER_ACCOUNT out=work.CHK_ACC nodupkey dupout=work.DUP_ACC;
+    by VERSION RESUP_KEY;
+run;
+proc sort data=work.MASTER_AE out=work.CHK_AE nodupkey dupout=work.DUP_AE;
+    by VERSION AE_EMPLOYEE_ID;
+run;
+proc sort data=work.MASTER_KPI out=work.CHK_KPI nodupkey dupout=work.DUP_KPI;
+    by VERSION KSEG;
+run;
+
+data _null_;
+    if 0 then set work.DUP_ACC nobs=NA;
+    if 0 then set work.DUP_AE  nobs=NE;
+    if 0 then set work.DUP_KPI nobs=NK;
+    if NA + NE + NK > 0 then do;
+        put "ERROR: duplicate keys in the masters - accounts " NA ", AEs " NE ", KPIs " NK ". Part 6 stopped.";
+        abort cancel;
+    end;
+    else put "NOTE: no duplicate keys in the &TABLE_SUFFIX masters.";
+    stop;
+run;
+
+
+
+
+/*==============================================================*/
+/* PART 7 - SAVE AND PROMOTE FOR VISUAL ANALYTICS (V18)         */
+/*==============================================================*/
+
+data _null_;
+    if not exist("WORK.MASTER_ACCOUNT") or not exist("WORK.MASTER_AE")
+       or not exist("WORK.MASTER_KPI") then do;
+        put "ERROR: Part 6 master tables not found - run Part 6 first. Part 7 stopped.";
+        abort cancel;
+    end;
+    else put "NOTE: master tables found - promoting &TABLE_SUFFIX..";
+run;
+
+
+/* 7.1 DROP ANY PROMOTED COPY FIRST */
+proc casutil;
+    droptable casdata="OPT_ACCOUNT_VERSIONS_&TABLE_SUFFIX" incaslib="GCS Operations - Public (DNFS)" quiet;
+    droptable casdata="OPT_AE_VERSIONS_&TABLE_SUFFIX"      incaslib="GCS Operations - Public (DNFS)" quiet;
+    droptable casdata="OPT_KPI_SUMMARY_&TABLE_SUFFIX"      incaslib="GCS Operations - Public (DNFS)" quiet;
+quit;
+
+
+/* 7.2 LOAD, PROMOTE, THEN SAVE TO DISK */
+proc casutil;
+    load data=work.MASTER_ACCOUNT outcaslib="GCS Operations - Public (DNFS)"
+         casout="OPT_ACCOUNT_VERSIONS_&TABLE_SUFFIX" promote;
+    save casdata="OPT_ACCOUNT_VERSIONS_&TABLE_SUFFIX" incaslib="GCS Operations - Public (DNFS)"
+         outcaslib="GCS Operations - Public (DNFS)"
+         casout="OPT_ACCOUNT_VERSIONS_&TABLE_SUFFIX..sashdat" replace;
+
+    load data=work.MASTER_AE outcaslib="GCS Operations - Public (DNFS)"
+         casout="OPT_AE_VERSIONS_&TABLE_SUFFIX" promote;
+    save casdata="OPT_AE_VERSIONS_&TABLE_SUFFIX" incaslib="GCS Operations - Public (DNFS)"
+         outcaslib="GCS Operations - Public (DNFS)"
+         casout="OPT_AE_VERSIONS_&TABLE_SUFFIX..sashdat" replace;
+
+    load data=work.MASTER_KPI outcaslib="GCS Operations - Public (DNFS)"
+         casout="OPT_KPI_SUMMARY_&TABLE_SUFFIX" promote;
+    save casdata="OPT_KPI_SUMMARY_&TABLE_SUFFIX" incaslib="GCS Operations - Public (DNFS)"
+         outcaslib="GCS Operations - Public (DNFS)"
+         casout="OPT_KPI_SUMMARY_&TABLE_SUFFIX..sashdat" replace;
+quit;
+
+
+/* 7.3 READ BACK THE SAVED KPI TABLE - settings, then every KPI */
+data work.P7_KPI;
+    set GCS.OPT_KPI_SUMMARY_&TABLE_SUFFIX;
+run;
+
+proc sort data=work.P7_KPI; by VERSION SEGMENT_ORD KSEG; run;
+
+title "PART 7 - SAVED KPI TABLE (&TABLE_SUFFIX) - SETTINGS PER VERSION AND SEGMENT";
+proc print data=work.P7_KPI noobs;
+    var VERSION SCENARIO_NAME SEGMENT SOLVER_STATUS CONSTRAINT_SUMMARY;
+run;
+title;
+
+proc transpose data=work.P7_KPI out=work._P7_L(rename=(COL1=VALUE))
+               name=KPI label=KPI_LABEL;
+    by VERSION SEGMENT_ORD KSEG;
+    var TOTAL_ACCOUNTS -- TYPE_CHECK_FAILS;
+run;
+
+data work._P7_L;
+    length VCOL $12;
+    set work._P7_L;
+    VCOL = cats("V", VERSION);
+run;
+
+proc sort data=work._P7_L; by KPI; run;
+
+data work._P7_L;
+    merge work._P7_L(in=V) work.KPI_DICT_K(keep=KPI KPI_ORD KPI_GROUP);
+    by KPI;
+    if V;
+run;
+
+proc sort data=work._P7_L; by KPI_ORD KPI_GROUP KPI KPI_LABEL SEGMENT_ORD KSEG VERSION; run;
+
+proc transpose data=work._P7_L out=work.P7_KPI_PRINT(drop=_NAME_);
+    by KPI_ORD KPI_GROUP KPI KPI_LABEL SEGMENT_ORD KSEG;
+    id VCOL;
+    var VALUE;
+run;
+
+title "PART 7 - SAVED KPI TABLE (&TABLE_SUFFIX) - EVERY KPI BY SEGMENT AND VERSION";
+proc print data=work.P7_KPI_PRINT noobs;
+    var KPI_GROUP KPI KPI_LABEL KSEG V:;
+    format V: best14.;
+run;
+title;
