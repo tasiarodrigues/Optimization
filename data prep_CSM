@@ -1,0 +1,661 @@
+/*==============================================================*/
+/* CSM DATA PREP - V6 (account level: SUP + CHILD)              */
+/*                                                              */
+/*   source : GCS Operations - Public (DNFS) /                  */
+/*            RPT_CSM_CHILDANDSUP.sashdat  (47,952 rows)        */
+/*   key    : ACCOUNT_ID (numeric)                              */
+/*   revenue: ERR TOTAL Forecast 2027 (Invoiced + Remaining)    */
+/*                                                              */
+/*   ORIGINAL_CSM = 2026 CSM from the source (never changed)    */
+/*   CURRENT_CSM  = blank (unassigned) if the CSM was deleted   */
+/*                  -> the optimisation uses CURRENT_CSM        */
+/*                                                              */
+/*   Platinum   = Platinum (Y/N) = Y                            */
+/*   Enterprise = every account that is NOT Platinum            */
+/*                                                              */
+/*   FLOW                                                       */
+/*    1. Load + rename + keep (GEO1-GEO5) + PROC CONTENTS       */
+/*    2. Checks: Customer Type values, Platinum mapping         */
+/*    3. Clean (first rule a row fails):                        */
+/*         1 Channel (any GEO1-5)  2 GEO1 missing               */
+/*         3 GEO2 missing  4 not Existing Customer              */
+/*         5 missing Account ID  6 duplicate Account ID         */
+/*       -> count of rows deleted per rule                      */
+/*    4. PRINT: top 20 CSMs by account count                    */
+/*    5. PRINT: accounts missing GEO3 / GEO4 / GEO5             */
+/*    ---- CONTROL BLOCK (edit after 4 + 5, then rerun) ----    */
+/*    6. Delete ACCOUNTS missing GEO3/4/5 (switches)            */
+/*    7. Delete CSMs by name and / or threshold                 */
+/*       -> accounts stay, CURRENT_CSM = unassigned             */
+/*    8. REPRINT: top 20 CSMs + missing GEO3/4/5                */
+/*    9. ACCOUNTS table + CSM table                             */
+/*   10. Tier-limit check (per CURRENT_CSM)                     */
+/*   11. Load audit                                             */
+/*   12. Save as _V6 + print                                    */
+/*                                                              */
+/*   output : CASUSER.ACCOUNTS_CHILDANDSUP_V6                   */
+/*            CASUSER.CSM_DATA_V6                               */
+/*            CASUSER.LOAD_AUDIT_V6                             */
+/*==============================================================*/
+
+/* ---------- CONFIG ---------- */
+%let SRC_CASLIB = GCS Operations - Public (DNFS);
+%let SRC_FILE   = RPT_CSM_CHILDANDSUP.sashdat;
+%let VER        = V6;
+%let PRINT_TOP  = 20;          /* CSMs shown in the CSM lists */
+
+/* tier limits (revenue in $, not $m) - for the tier check only */
+%let PLAT_MAX_N   = 4;
+%let PLAT_MAX_REV = 50000000;
+%let ENT_MAX_N    = 10;
+%let ENT_MAX_REV  = 20000000;
+%let ENT_MIN_REV  = 5000000;
+
+
+%macro cas_start;
+    %if %sysfunc(sessfound(Tasia1)) = 0 %then %do; cas Tasia1; %end;
+    %else %do; options sessref=Tasia1; %end;
+%mend;
+%cas_start;
+caslib _all_ assign;
+options validvarname=any;
+
+
+/* =========================================================
+   1. LOAD + RENAME + KEEP  (CAS side)
+   Long names are renamed or dropped here, so nothing over
+   32 chars reaches SAS Compute. Empty 2027 CSM / RS / Sales
+   Manager columns are not kept.
+   ========================================================= */
+proc casutil incaslib="&SRC_CASLIB" outcaslib="casuser";
+    droptable casdata="CHILDSUP_RAW" incaslib="casuser" quiet;
+    load casdata="&SRC_FILE" casout="CHILDSUP_RAW";
+run;
+
+proc cas;
+    table.alterTable / caslib="casuser", name="CHILDSUP_RAW",
+        columns={
+            {name="Account ID",                 rename="ACCOUNT_ID"},
+            {name="Account Name",               rename="ACCOUNT_NAME"},
+            {name="Account Level",              rename="ACCOUNT_LEVEL"},
+            {name="SUP ID",                     rename="SUP_ID"},
+            {name="SUP Name",                   rename="SUP_NAME"},
+            {name="2026 CSM",                   rename="ORIGINAL_CSM"},
+            {name="2026 RS",                    rename="RS_2026"},
+            {name="2026 AE",                    rename="AE_2026"},
+            {name="2027 AE (New)",              rename="CURRENT_AE"},
+            {name="Customer Type",              rename="CUSTOMER_TYPE"},
+            {name="2027 Segmentation Industry", rename="SEG_INDUSTRY_2027"},
+            {name="SAS Industry",               rename="SAS_INDUSTRY"},
+            {name="Geo 1 (new)",                rename="GEO1"},
+            {name="Geo 2 (new)",                rename="GEO2"},
+            {name="Geo 3 (new)",                rename="GEO3"},
+            {name="Geo 4 (new)",                rename="GEO4"},
+            {name="Geo 5 (new)",                rename="GEO5"},
+            {name="Platinum (Y/N)",             rename="PLATINUM_RAW"},
+            {name="Tier",                       rename="TIER_SRC"},
+            {name="ERR TOTAL Forecast 2027 (Invoiced + Remaining)", rename="REVENUE"}
+        };
+    table.alterTable / caslib="casuser", name="CHILDSUP_RAW",
+        keep={"ACCOUNT_ID","ACCOUNT_NAME","ACCOUNT_LEVEL","SUP_ID","SUP_NAME",
+              "ORIGINAL_CSM","RS_2026","AE_2026","CURRENT_AE",
+              "CUSTOMER_TYPE","SEG_INDUSTRY_2027","SAS_INDUSTRY",
+              "GEO1","GEO2","GEO3","GEO4","GEO5",
+              "PLATINUM_RAW","TIER_SRC","REVENUE"};
+quit;
+
+libname cu cas caslib="casuser" datalimit=all;
+
+title "PROC CONTENTS - CHILDSUP_RAW (renamed, before cleaning)";
+proc contents data=cu.CHILDSUP_RAW varnum; run;
+title;
+
+
+/* =========================================================
+   2. PREPARE + CHECKS
+   ========================================================= */
+data work.acct_all;
+    set cu.CHILDSUP_RAW;
+    length DROP_REASON $40 ACCOUNT_TIER $10;
+
+    CUSTOMER_TYPE = strip(CUSTOMER_TYPE);
+    ACCOUNT_LEVEL = strip(ACCOUNT_LEVEL);
+    GEO1          = strip(GEO1);
+    GEO2          = strip(GEO2);
+    GEO3          = strip(GEO3);
+    GEO4          = strip(GEO4);
+    GEO5          = strip(GEO5);
+    CURRENT_AE    = strip(CURRENT_AE);
+    ORIGINAL_CSM  = compbl(strip(ORIGINAL_CSM));
+
+    /* platinum flag - raw column is Y / N (blank -> Enterprise) */
+    PLATINUM_FLAG = (upcase(strip(PLATINUM_RAW)) = "Y");
+    ACCOUNT_TIER  = ifc(PLATINUM_FLAG = 1, "Platinum", "Enterprise");
+    if missing(REVENUE) then REVENUE = 0;
+
+    /* 3. cleaning rules - first rule failed wins */
+    if      index(upcase(GEO1),'CHANNEL') > 0
+         or index(upcase(GEO2),'CHANNEL') > 0
+         or index(upcase(GEO3),'CHANNEL') > 0
+         or index(upcase(GEO4),'CHANNEL') > 0
+         or index(upcase(GEO5),'CHANNEL') > 0      then DROP_REASON = "1. Channel geo";
+    else if missing(GEO1)                          then DROP_REASON = "2. GEO1 missing";
+    else if missing(GEO2)                          then DROP_REASON = "3. GEO2 missing";
+    else if CUSTOMER_TYPE ne "Existing Customer"   then DROP_REASON = "4. Not Existing Customer";
+    else if missing(ACCOUNT_ID)                    then DROP_REASON = "5. Missing Account ID";
+run;
+
+title "Check - Customer Type values in the source";
+proc freq data=work.acct_all order=freq;
+    tables CUSTOMER_TYPE / missing nocum;
+run;
+
+title "Check - Platinum raw value -> flag";
+proc freq data=work.acct_all;
+    tables PLATINUM_RAW*PLATINUM_FLAG / list missing nocum;
+run;
+title;
+
+
+/* =========================================================
+   3. CLEAN + COUNT OF ROWS DELETED PER RULE
+   ========================================================= */
+data work.acct_clean;
+    set work.acct_all;
+    where missing(DROP_REASON);
+    drop DROP_REASON;
+run;
+
+proc sort data=work.acct_clean nodupkey dupout=work.acct_dups;
+    by ACCOUNT_ID;
+run;
+
+proc freq data=work.acct_all noprint;
+    tables DROP_REASON / out=work._clean_r(drop=percent);
+    where not missing(DROP_REASON);
+run;
+
+data _null_;
+    if 0 then set work.acct_all   nobs=n1;
+    if 0 then set work.acct_dups  nobs=n2;
+    if 0 then set work.acct_clean nobs=n3;
+    call symputx('c_loaded', n1);
+    call symputx('c_dups',   n2);
+    call symputx('c_kept',   n3);
+    stop;
+run;
+
+data work.CLEAN_COUNT;
+    length STEP $50;
+    if _n_ = 1 then do;
+        STEP = "Loaded (source rows)"; ROWS = &c_loaded; output;
+    end;
+    set work._clean_r end=last;
+    STEP = cats("Deleted: ", DROP_REASON); ROWS = COUNT; output;
+    if last then do;
+        STEP = "Deleted: 6. Duplicate Account ID"; ROWS = &c_dups; output;
+        STEP = "Rows left after cleaning";         ROWS = &c_kept; output;
+    end;
+    keep STEP ROWS;
+    format ROWS comma10.;
+run;
+
+title "Cleaning - rows deleted per rule";
+proc print data=work.CLEAN_COUNT noobs; run;
+title;
+
+
+/* =========================================================
+   HELPER MACROS
+   ========================================================= */
+
+/* CSM name + count of accounts, counted here row by row from
+   the account data. Top N CSMs (descending), then one
+   (unassigned) row at the bottom. Nothing else is printed.     */
+%macro csm_list(ds=, csmvar=, ttl=, top=&PRINT_TOP);
+    proc sort data=&ds(keep=&csmvar ACCOUNT_ID) out=work._cl_rows;
+        by &csmvar;
+    run;
+
+    data work._cl_count;
+        set work._cl_rows;
+        by &csmvar;
+        length CSM $100;
+        if first.&csmvar then N_ACCOUNTS = 0;
+        N_ACCOUNTS + 1;
+        if last.&csmvar then do;
+            UNASSIGNED = missing(&csmvar);
+            CSM = ifc(UNASSIGNED, "(unassigned)", &csmvar);
+            output;
+        end;
+        keep CSM N_ACCOUNTS UNASSIGNED;
+    run;
+
+    proc sort data=work._cl_count;
+        by UNASSIGNED descending N_ACCOUNTS CSM;
+    run;
+
+    data work._cl_show;
+        set work._cl_count(where=(UNASSIGNED = 0) obs=&top)
+            work._cl_count(where=(UNASSIGNED = 1));
+        keep CSM N_ACCOUNTS;
+    run;
+
+    title "&ttl";
+    proc print data=work._cl_show noobs label;
+        label CSM = "CSM Name" N_ACCOUNTS = "Count of Accounts";
+        var CSM N_ACCOUNTS;
+    run;
+    title;
+%mend;
+
+/* accounts missing GEO3 / GEO4 / GEO5 */
+%macro geo_missing(ds=, ttl=);
+    data work._geo_miss;
+        set &ds end=last;
+        length GEO $5;
+        N_ALL + 1;
+        M3 + missing(GEO3);
+        M4 + missing(GEO4);
+        M5 + missing(GEO5);
+        if last then do;
+            GEO = "GEO3"; N_MISSING = M3; PCT_MISSING = M3 / N_ALL; output;
+            GEO = "GEO4"; N_MISSING = M4; PCT_MISSING = M4 / N_ALL; output;
+            GEO = "GEO5"; N_MISSING = M5; PCT_MISSING = M5 / N_ALL; output;
+        end;
+        keep GEO N_MISSING N_ALL PCT_MISSING;
+        format PCT_MISSING percent8.1;
+    run;
+
+    title "&ttl";
+    proc print data=work._geo_miss noobs label;
+        label GEO = "Geo" N_MISSING = "Accounts missing"
+              N_ALL = "Total accounts" PCT_MISSING = "% missing";
+        var GEO N_MISSING N_ALL PCT_MISSING;
+    run;
+    title;
+%mend;
+
+
+/* =========================================================
+   4. PRINT - CSMs after cleaning
+   ========================================================= */
+%csm_list(ds=work.acct_clean, csmvar=ORIGINAL_CSM,
+          ttl=%str(Accounts per 2026 CSM - after cleaning));
+
+
+/* =========================================================
+   5. PRINT - accounts missing GEO3 / GEO4 / GEO5
+   ========================================================= */
+%geo_missing(ds=work.acct_clean,
+             ttl=%str(Accounts missing GEO3 / GEO4 / GEO5 - after cleaning));
+
+
+/* #############################################################
+   ##                     CONTROL BLOCK                       ##
+   ##   Look at the prints from steps 4 and 5, edit, rerun.   ##
+   ############################################################# */
+
+/* --- A. Delete ACCOUNTS with a missing GEO3 / GEO4 / GEO5 ---
+   Y = delete those account rows,  N = keep them               */
+%let DEL_MISSING_GEO3 = N;
+%let DEL_MISSING_GEO4 = N;
+%let DEL_MISSING_GEO5 = N;
+
+/* --- B. Delete CSMs by name ---------------------------------
+   One name per line between DATALINES; and the ; line.
+   Case, extra spaces, dots and hyphens don't matter, and small
+   spelling mistakes are matched to the closest real CSM name.
+   To delete nobody by name, remove all the name lines.         */
+data work.REMOVE_LIST;
+    infile datalines truncover;
+    input TYPED_NAME $100.;
+    if not missing(TYPED_NAME);
+datalines;
+Brian White
+Thomas Tribe
+Julia Scott
+Rodney Carson
+Krishna Palan
+Emily Hermanson
+Gabriel Barbieri
+Annemarie Phearsdorf
+Mike Fontanilla
+;
+run;
+
+/* --- C. Delete CSMs by account count ------------------------
+   CSMs holding MORE than this many accounts are deleted.
+   0 = threshold switched off.                                 */
+%let ACCT_THRESHOLD = 1000;
+
+/* --- Spelling tolerance for B -------------------------------
+   0   = exact names only (case / spaces still ignored)
+   200 = about 2 wrong / missing / extra letters               */
+%let NAME_TOLERANCE = 200;
+
+/* ############################################################# */
+
+
+/* =========================================================
+   6. DELETE ACCOUNTS missing GEO3 / GEO4 / GEO5
+   (control A - these rows leave the data completely)
+   ========================================================= */
+data work.acct_geo(drop=DROP_REASON) work._geo_dropped(keep=DROP_REASON);
+    set work.acct_clean;
+    length DROP_REASON $40;
+    if      upcase("&DEL_MISSING_GEO3") = "Y" and missing(GEO3) then DROP_REASON = "7. GEO3 missing (control)";
+    else if upcase("&DEL_MISSING_GEO4") = "Y" and missing(GEO4) then DROP_REASON = "8. GEO4 missing (control)";
+    else if upcase("&DEL_MISSING_GEO5") = "Y" and missing(GEO5) then DROP_REASON = "9. GEO5 missing (control)";
+
+    if missing(DROP_REASON) then output work.acct_geo;
+    else output work._geo_dropped;
+run;
+
+
+/* =========================================================
+   7. DELETE CSMs  (control B names + C threshold)
+   Counts are taken AFTER the geo deletions in step 6.
+   ========================================================= */
+proc sort data=work.acct_geo(keep=ORIGINAL_CSM ACCOUNT_ID) out=work._rows_geo;
+    by ORIGINAL_CSM;
+run;
+
+data work.CSM_COUNT_GEO;
+    set work._rows_geo;
+    by ORIGINAL_CSM;
+    if first.ORIGINAL_CSM then N_ACCOUNTS = 0;
+    N_ACCOUNTS + 1;
+    if last.ORIGINAL_CSM and not missing(ORIGINAL_CSM) then output;
+    keep ORIGINAL_CSM N_ACCOUNTS;
+run;
+
+/* 7a. match typed names to real CSM names */
+data work._csm_keys;
+    set work.CSM_COUNT_GEO;
+    length CSM_KEY $100;
+    CSM_KEY = upcase(compbl(strip(translate(ORIGINAL_CSM, '    ', '.,-_'))));
+    keep ORIGINAL_CSM CSM_KEY;
+run;
+
+data work.NAME_MATCH;
+    length TYPED_NAME $100 TYPED_KEY $100 MATCHED_CSM $100 STATUS $40;
+    set work.REMOVE_LIST;
+    TYPED_KEY = upcase(compbl(strip(translate(TYPED_NAME, '    ', '.,-_'))));
+    if missing(TYPED_KEY) then delete;
+
+    BEST = 1e9; SECOND = 1e9; MATCHED_CSM = "";
+    do p = 1 to n_csm;
+        set work._csm_keys point=p nobs=n_csm;
+        s = min(compged(trim(TYPED_KEY), trim(CSM_KEY)),
+                compged(trim(CSM_KEY),   trim(TYPED_KEY)));
+        if s < BEST then do;
+            SECOND = BEST; BEST = s; MATCHED_CSM = ORIGINAL_CSM;
+        end;
+        else if s < SECOND then SECOND = s;
+    end;
+    MATCH_SCORE = BEST;
+
+    if BEST = 0 then STATUS = "Exact match - deleted";
+    else if BEST <= &NAME_TOLERANCE and SECOND = BEST
+                 then STATUS = "AMBIGUOUS - NOT deleted";
+    else if BEST <= &NAME_TOLERANCE
+                 then STATUS = "Close match - deleted";
+    else             STATUS = "NOT FOUND - check spelling";
+
+    REMOVE = (STATUS =: "Exact" or STATUS =: "Close");
+    if not REMOVE then
+        put "WARNING: Delete-list name '" TYPED_NAME +(-1) "' -> " STATUS
+            " (closest: " MATCHED_CSM +(-1) ")";
+
+    keep TYPED_NAME MATCHED_CSM MATCH_SCORE STATUS REMOVE;
+run;
+
+title "Name check - each typed name and the CSM it matched";
+proc print data=work.NAME_MATCH noobs label;
+    label TYPED_NAME  = "Typed name"
+          MATCHED_CSM = "Matched / closest CSM"
+          MATCH_SCORE = "Spelling distance (0 = exact)"
+          STATUS      = "Status";
+    var TYPED_NAME MATCHED_CSM MATCH_SCORE STATUS;
+run;
+title;
+
+/* 7b. final list of CSMs to delete (names + threshold) */
+data work._name_hits;
+    set work.NAME_MATCH(where=(REMOVE = 1));
+    length ORIGINAL_CSM $100;
+    ORIGINAL_CSM = MATCHED_CSM;
+    keep ORIGINAL_CSM;
+run;
+proc sort data=work._name_hits nodupkey; by ORIGINAL_CSM; run;
+
+data work.REMOVED_CSM;
+    length ORIGINAL_CSM $100;
+    merge work.CSM_COUNT_GEO(in=a) work._name_hits(in=b);
+    by ORIGINAL_CSM;
+    if a;
+    if b or (&ACCT_THRESHOLD > 0 and N_ACCOUNTS > &ACCT_THRESHOLD);
+    keep ORIGINAL_CSM;
+run;
+
+/* 7c. accounts stay; CURRENT_CSM blank for deleted CSMs */
+data work.acct_final;
+    if _n_ = 1 then do;
+        declare hash rem(dataset: "work.REMOVED_CSM");
+        rem.defineKey("ORIGINAL_CSM");
+        rem.defineDone();
+    end;
+    set work.acct_geo;
+    CURRENT_CSM = ORIGINAL_CSM;
+    if not missing(ORIGINAL_CSM) and rem.find() = 0 then call missing(CURRENT_CSM);
+run;
+
+
+/* =========================================================
+   8. REPRINT - after deletions
+   ========================================================= */
+%csm_list(ds=work.acct_final, csmvar=CURRENT_CSM,
+          ttl=%str(Accounts per CURRENT CSM - AFTER deletions));
+
+%geo_missing(ds=work.acct_final,
+             ttl=%str(Accounts missing GEO3 / GEO4 / GEO5 - AFTER deletions));
+
+
+/* =========================================================
+   9a. ACCOUNTS TABLE
+   ========================================================= */
+data work.ACCOUNTS_CHILDANDSUP;
+    retain ACCOUNT_ID ACCOUNT_NAME ACCOUNT_LEVEL SUP_ID SUP_NAME
+           GEO1 GEO2 GEO3 GEO4 GEO5 SAS_INDUSTRY SEG_INDUSTRY_2027
+           ACCOUNT_TIER PLATINUM_FLAG PLATINUM_RAW TIER_SRC
+           CURRENT_AE AE_FLAG AE_2026
+           ORIGINAL_CSM CURRENT_CSM CSM_FLAG RS_2026
+           CUSTOMER_TYPE REVENUE;
+    set work.acct_final;
+    AE_FLAG  = (not missing(CURRENT_AE));
+    CSM_FLAG = (not missing(CURRENT_CSM));
+    format REVENUE comma15.;
+run;
+
+
+/* =========================================================
+   9b. CSM TABLE  (from CURRENT_CSM - deleted CSMs not in it)
+   Geo = most common GEO1-GEO5 combination per CSM
+   ========================================================= */
+proc summary data=work.ACCOUNTS_CHILDANDSUP(where=(CSM_FLAG=1)) nway missing;
+    class CURRENT_CSM GEO1 GEO2 GEO3 GEO4 GEO5;
+    output out=work.csm_geo(drop=_type_);
+run;
+
+proc sort data=work.csm_geo;
+    by CURRENT_CSM descending _freq_ GEO1 GEO2 GEO3 GEO4 GEO5;
+run;
+
+data work.csm_topgeo;
+    set work.csm_geo;
+    by CURRENT_CSM descending _freq_;
+    if first.CURRENT_CSM;
+    keep CURRENT_CSM GEO1 GEO2 GEO3 GEO4 GEO5;
+run;
+
+data work._csm_tier;
+    set work.ACCOUNTS_CHILDANDSUP(where=(CSM_FLAG=1)
+                     keep=CURRENT_CSM CSM_FLAG PLATINUM_FLAG ACCOUNT_LEVEL REVENUE);
+    N_SUP        = (upcase(ACCOUNT_LEVEL) = "SUP");
+    N_CHILD      = (upcase(ACCOUNT_LEVEL) ne "SUP");
+    N_PLATINUM   = (PLATINUM_FLAG = 1);
+    N_ENTERPRISE = (PLATINUM_FLAG = 0);
+    PLAT_REVENUE = REVENUE * N_PLATINUM;
+    ENT_REVENUE  = REVENUE * N_ENTERPRISE;
+run;
+
+proc summary data=work._csm_tier nway;
+    class CURRENT_CSM;
+    var N_SUP N_CHILD N_PLATINUM N_ENTERPRISE REVENUE PLAT_REVENUE ENT_REVENUE;
+    output out=work.csm_count(drop=_type_ rename=(_freq_=N_ACCOUNTS REVENUE=TOTAL_REVENUE))
+        sum=;
+run;
+
+data work.CSM_DATA;
+    retain CSM_NAME GEO1 GEO2 GEO3 GEO4 GEO5 N_ACCOUNTS N_SUP N_CHILD
+           N_PLATINUM N_ENTERPRISE TOTAL_REVENUE PLAT_REVENUE ENT_REVENUE;
+    merge work.csm_topgeo(rename=(CURRENT_CSM=CSM_NAME))
+          work.csm_count  (rename=(CURRENT_CSM=CSM_NAME));
+    by CSM_NAME;
+    format TOTAL_REVENUE PLAT_REVENUE ENT_REVENUE comma15.;
+run;
+
+
+/* =========================================================
+   10. TIER-LIMIT CHECK (per CURRENT_CSM, after deletions)
+   ========================================================= */
+data work.CSM_TIER_CHECK;
+    set work.CSM_DATA;
+    PLAT_OVER_N       = (N_PLATINUM   > &PLAT_MAX_N);
+    PLAT_OVER_REV     = (PLAT_REVENUE > &PLAT_MAX_REV);
+    ENT_OVER_N        = (N_ENTERPRISE > &ENT_MAX_N);
+    ENT_OVER_REV      = (ENT_REVENUE  > &ENT_MAX_REV);
+    ENT_UNDER_MIN_REV = (N_ENTERPRISE > 0 and ENT_REVENUE < &ENT_MIN_REV);
+    ANY_BREACH = max(PLAT_OVER_N, PLAT_OVER_REV, ENT_OVER_N, ENT_OVER_REV, ENT_UNDER_MIN_REV);
+run;
+
+title "Tier check - number of CSMs breaking each limit";
+proc means data=work.CSM_TIER_CHECK n sum maxdec=0;
+    var PLAT_OVER_N PLAT_OVER_REV ENT_OVER_N ENT_OVER_REV ENT_UNDER_MIN_REV ANY_BREACH;
+run;
+
+title "Tier check - CSMs with at least one breach";
+proc print data=work.CSM_TIER_CHECK(where=(ANY_BREACH = 1)) noobs;
+    var CSM_NAME N_ACCOUNTS N_PLATINUM PLAT_REVENUE N_ENTERPRISE ENT_REVENUE
+        PLAT_OVER_N PLAT_OVER_REV ENT_OVER_N ENT_OVER_REV ENT_UNDER_MIN_REV;
+run;
+title;
+
+
+/* =========================================================
+   11. LOAD AUDIT
+   ========================================================= */
+data work._all_drops;
+    set work.acct_all(keep=DROP_REASON where=(not missing(DROP_REASON)))
+        work._geo_dropped;
+run;
+
+proc freq data=work._all_drops noprint;
+    tables DROP_REASON / out=work.audit_r(drop=percent);
+run;
+
+data _null_;
+    if 0 then set work.ACCOUNTS_CHILDANDSUP nobs=n1;
+    if 0 then set work.CSM_COUNT_GEO        nobs=n2;
+    if 0 then set work.REMOVED_CSM          nobs=n3;
+    if 0 then set work.CSM_DATA             nobs=n4;
+    call symputx('n_final',   n1);
+    call symputx('n_csm_bef', n2);
+    call symputx('n_csm_del', n3);
+    call symputx('n_csm_aft', n4);
+    stop;
+run;
+
+data _null_;
+    set work.ACCOUNTS_CHILDANDSUP end=last;
+    n_sup    + (upcase(ACCOUNT_LEVEL) = "SUP");
+    n_child  + (upcase(ACCOUNT_LEVEL) ne "SUP");
+    n_plat   + (PLATINUM_FLAG = 1);
+    n_ent    + (PLATINUM_FLAG = 0);
+    n_assign + (CSM_FLAG = 1);
+    n_unass  + (CSM_FLAG = 0);
+    if last then do;
+        call symputx('n_sup',    n_sup);
+        call symputx('n_child',  n_child);
+        call symputx('n_plat',   n_plat);
+        call symputx('n_ent',    n_ent);
+        call symputx('n_assign', n_assign);
+        call symputx('n_unass',  n_unass);
+    end;
+run;
+
+data work.LOAD_AUDIT;
+    length STEP $60;
+    if _n_ = 1 then do;
+        STEP = "Loaded (source rows)";             ROWS = &c_loaded; output;
+        STEP = "Deleted: 6. Duplicate Account ID"; ROWS = &c_dups;   output;
+    end;
+    set work.audit_r end=last;
+    STEP = cats("Deleted: ", DROP_REASON); ROWS = COUNT; output;
+    if last then do;
+        STEP = "Final ACCOUNTS_CHILDANDSUP rows";  ROWS = &n_final;   output;
+        STEP = "   of which SUP";                  ROWS = &n_sup;     output;
+        STEP = "   of which Child";                ROWS = &n_child;   output;
+        STEP = "   of which Platinum";             ROWS = &n_plat;    output;
+        STEP = "   of which Enterprise";           ROWS = &n_ent;     output;
+        STEP = "   assigned to a CURRENT_CSM";     ROWS = &n_assign;  output;
+        STEP = "   unassigned";                    ROWS = &n_unass;   output;
+        STEP = "CSMs before deletion";             ROWS = &n_csm_bef; output;
+        STEP = "CSMs deleted (names + threshold)"; ROWS = &n_csm_del; output;
+        STEP = "CSMs in CSM_DATA";                 ROWS = &n_csm_aft; output;
+    end;
+    keep STEP ROWS;
+    format ROWS comma10.;
+run;
+
+title "Load audit - &VER  (GEO3/4/5 delete: &DEL_MISSING_GEO3/&DEL_MISSING_GEO4/&DEL_MISSING_GEO5, threshold: &ACCT_THRESHOLD)";
+proc print data=work.LOAD_AUDIT noobs; run;
+title;
+
+
+/* =========================================================
+   12. PROMOTE + SAVE (_V6) + PRINT
+   ========================================================= */
+%macro promote_save(tbl);
+    proc casutil outcaslib="casuser";
+        droptable casdata="&tbl._&VER" incaslib="casuser" quiet;
+        load data=work.&tbl casout="&tbl._&VER" promote;
+        save casdata="&tbl._&VER" incaslib="casuser" casout="&tbl._&VER..sashdat" replace;
+    run;
+%mend;
+%promote_save(ACCOUNTS_CHILDANDSUP);
+%promote_save(CSM_DATA);
+%promote_save(LOAD_AUDIT);
+
+proc casutil;
+    droptable casdata="CHILDSUP_RAW" incaslib="casuser" quiet;
+run;
+
+title "PROC CONTENTS - ACCOUNTS_CHILDANDSUP_&VER";
+proc contents data=work.ACCOUNTS_CHILDANDSUP varnum; run;
+
+title "PROC CONTENTS - CSM_DATA_&VER";
+proc contents data=work.CSM_DATA varnum; run;
+
+title "ACCOUNTS_CHILDANDSUP_&VER - level x tier";
+proc freq data=work.ACCOUNTS_CHILDANDSUP;
+    tables ACCOUNT_LEVEL*ACCOUNT_TIER ACCOUNT_TIER*CSM_FLAG / missing norow nocol nopercent;
+run;
+
+%csm_list(ds=work.ACCOUNTS_CHILDANDSUP, csmvar=CURRENT_CSM, top=MAX,
+          ttl=%str(Final - all CSMs with count of accounts));
+
+title "ACCOUNTS_CHILDANDSUP_&VER - first 20 rows";
+proc print data=work.ACCOUNTS_CHILDANDSUP(obs=20) noobs; run;
+title;
