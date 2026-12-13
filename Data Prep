@@ -1,0 +1,641 @@
+options obs=max replace nosyntaxcheck;
+
+/****************************************************************/
+/* STEP 0 - DATA PREP AND SUMMARY                               */
+/* TERRITORY OPTIMISATION - V5                                  */
+/*                                                              */
+/* Input  : ACCOUNT_V5, AE_V5 + ExtraAE_V5 (appended)           */
+/* Output : ACCOUNT_V5_PREPPED, AE_V5_PREPPED                   */
+/*          ACCOUNT_V5_EXISTING, AE_V5_EXISTING                 */
+/*          ACCOUNT_V5_PROSPECT, AE_V5_PROSPECT                 */
+/*          (all replaced in CAS)                               */
+/*                                                              */
+/* Accounts removed (first rule that applies):                  */
+/*   1 GEO1 or GEO2 missing                                     */
+/*   2 Channel geo  (GEO0/GEO1/GEO2 contains CHAN)              */
+/*   3 Status not Existing Customer or Prospect                 */
+/*   4 Platinum     (platinum flag or GEO1/GEO2 contains PLATI) */
+/* AEs removed (all reasons recorded):                          */
+/*   left company, leadership, missing geo, channel, platinum   */
+/* Fix: FINANCIAL SERVICES_ -> FINANCIAL SERVICES               */
+/* Accounts whose AE is removed are kept, but unassigned        */
+/* AE duplicates: AE_V5 row kept over ExtraAE_V5 row            */
+/*                                                              */
+/* DEFINITIONS                                                  */
+/*   Existing account : account_status = "Existing Customer"    */
+/*   Prospect account : account_status = "Prospect"             */
+/*                                                              */
+/*   Existing AE : EXISTING_AE_FLAG = 1                         */
+/*                 sup_existing_cnt >= EXISTING_MIN (4)         */
+/*                 OR pct_existing_sups > EXISTING_PCT (90%)    */
+/*   Prospect AE : EXISTING_AE_FLAG = 0                         */
+/*                 neither condition met                        */
+/*   AE with both inputs missing : flag left blank, counted in  */
+/*                 AES but not as existing or prospect AE       */
+/*                 (so not in AE_V5_EXISTING or AE_V5_PROSPECT) */
+/*                                                              */
+/*   Note: sup_existing_cnt and pct_existing_sups come from the */
+/*   AE source file, they are not recalculated after accounts   */
+/*   are removed                                                */
+/*                                                              */
+/* RATIOS (per territory, blank when there are no AEs)          */
+/*   ACCOUNTS_PER_AE          = ACCOUNTS / AES                  */
+/*   EXISTING_PER_EXISTING_AE = EXISTING_ACCOUNTS / EXISTING_AES*/
+/*   PROSPECTS_PER_PROSPECT_AE= PROSPECTS / PROSPECT_AES        */
+/****************************************************************/
+
+
+/****************************************************************/
+/* 0.1 - CONTROL BLOCK (change values here only)                */
+/****************************************************************/
+
+%let MAKE_EXISTING_FLAG = Y;   /* Y = create EXISTING_AE_FLAG and print the geo tables */
+                               /* N = flag left blank, geo tables not printed          */
+%let EXISTING_MIN       = 4;   /* existing AE if sup_existing_cnt >= this ...          */
+%let EXISTING_PCT       = 0.9; /* ... OR pct existing sups > this (0.9 = 90%)          */
+                               /* flag = 0 means the AE is counted as a prospect AE    */
+
+
+/****************************************************************/
+/* 0.2 - CONNECT AND LOAD                                       */
+/****************************************************************/
+
+cas Tasia1 sessopts=(caslib="GCS Operations - Public (DNFS)" timeout=1800 locale="en_US");
+
+libname GCS cas sessref=Tasia1 caslib="GCS Operations - Public (DNFS)" datalimit=all;
+
+/* employee IDs are held as text ($32) everywhere:                */
+/*   accounts : emp_id      AEs : employee_id                     */
+/* cats() works whether the source column is numeric or varchar; */
+/* a numeric blank gives "." so that is set back to blank         */
+
+data ACC_RAW;
+    length emp_id $32;
+    set GCS.ACCOUNT_V5 (rename=(emp_id=_EMP_ID_IN));
+    emp_id = cats(_EMP_ID_IN);
+    if emp_id = "." then emp_id = "";
+    drop _EMP_ID_IN;
+run;
+
+/* AE file = AE_V5 with ExtraAE_V5 appended underneath           */
+/* AE_SOURCE shows which file each row came from                 */
+/* each file is read on its own so employee_id can be made text  */
+/* in both before stacking                                       */
+data AE_PART1;
+    length AE_SOURCE $12 employee_id $32;
+    set GCS.AE_V5 (rename=(employee_id=_EMP_ID_IN));
+    AE_SOURCE   = "AE_V5";
+    employee_id = cats(_EMP_ID_IN);
+    if employee_id = "." then employee_id = "";
+    drop _EMP_ID_IN;
+run;
+
+data AE_PART2;
+    length AE_SOURCE $12 employee_id $32;
+    set GCS.ExtraAE_V5 (rename=(employee_id=_EMP_ID_IN));
+    AE_SOURCE   = "EXTRAAE_V5";
+    employee_id = cats(_EMP_ID_IN);
+    if employee_id = "." then employee_id = "";
+    drop _EMP_ID_IN;
+run;
+
+/* if the log now shows another "defined as both" error or a     */
+/* "multiple lengths" warning, another column differs too        */
+data AE_RAW;
+    set AE_PART1 AE_PART2;
+run;
+
+/* 0.2.0 sample IDs from each file - check they look the same    */
+/* (e.g. one file "012345", the other "12345" would not match)   */
+title "0.2.0 SAMPLE EMPLOYEE IDs - ACCOUNT FILE";
+proc print data=ACC_RAW(obs=5 keep=emp_id where=(not missing(emp_id))) noobs; run;
+title "0.2.0 SAMPLE EMPLOYEE IDs - AE_V5";
+proc print data=AE_PART1(obs=5 keep=employee_id) noobs; run;
+title "0.2.0 SAMPLE EMPLOYEE IDs - EXTRAAE_V5";
+proc print data=AE_PART2(obs=5 keep=employee_id) noobs; run;
+title;
+
+title "0.2.1 AE ROWS BY SOURCE FILE";
+proc freq data=AE_RAW;
+    tables AE_SOURCE / nocum;
+run;
+title;
+
+
+/****************************************************************/
+/* 0.3 - CLEAN ACCOUNTS                                         */
+/****************************************************************/
+
+data ACC_STD;
+    set ACC_RAW;
+    length GEO0 GEO1 GEO2 SUB_INDUSTRY $60;
+
+    /* territories in upper case, placeholders made blank */
+    GEO1 = upcase(strip(optimisation_territory_1));
+    GEO2 = upcase(strip(optimisation_territory_2));
+    if GEO1 in ("N/A","NA","NULL","-") then GEO1 = "";
+    if GEO2 in ("N/A","NA","NULL","-") then GEO2 = "";
+
+    /* fix Financial Services with a trailing underscore */
+    if GEO1 = "FINANCIAL SERVICES_" then GEO1 = "FINANCIAL SERVICES";
+    if GEO2 = "FINANCIAL SERVICES_" then GEO2 = "FINANCIAL SERVICES";
+
+    GEO0 = scan(GEO1, 1, "_");
+
+    SUB_INDUSTRY = upcase(strip(subindustry));
+    if SUB_INDUSTRY in ("N/A","NA","NULL","-","UNKNOWN","NONE") then SUB_INDUSTRY = "";
+
+    /* money and % columns from text to numbers (originals kept) */
+    REVENUE_2025_NUM          = input(compress(revenue_2025,          "$,% "), ?? 32.);
+    BIA_WALLET_NUM            = input(compress(bia_wallet,            "$,% "), ?? 32.);
+    HG_ANNUAL_SALES_NUM       = input(compress(hg_annual_sales,       "$,% "), ?? 32.);
+    ORION_ANNUAL_SALES_NUM    = input(compress(orion_annual_sales,    "$,% "), ?? 32.);
+    POTENTIAL_REVENUE_NUM     = input(compress(potential_revenue,     "$,% "), ?? 32.);
+    BIA_WALLET_SHARE_LEFT_PCT = input(compress(bia_wallet_share_left, "$,% "), ?? 32.) / 100;
+
+    format REVENUE_2025_NUM BIA_WALLET_NUM HG_ANNUAL_SALES_NUM
+           ORION_ANNUAL_SALES_NUM POTENTIAL_REVENUE_NUM comma20.
+           BIA_WALLET_SHARE_LEFT_PCT percent8.1;
+run;
+
+
+/****************************************************************/
+/* 0.4 - CLEAN AEs AND ADD EXISTING AE FLAG                     */
+/****************************************************************/
+
+data AE_STD;
+    set AE_RAW;
+    length GEO0 GEO1 GEO2 SUB_INDUSTRY $60;
+
+    GEO1 = upcase(strip(optimisation_territory_1));
+    GEO2 = upcase(strip(optimisation_territory_2));
+    if GEO1 in ("N/A","NA","NULL","-") then GEO1 = "";
+    if GEO2 in ("N/A","NA","NULL","-") then GEO2 = "";
+
+    /* same Financial Services fix as accounts */
+    if GEO1 = "FINANCIAL SERVICES_" then GEO1 = "FINANCIAL SERVICES";
+    if GEO2 = "FINANCIAL SERVICES_" then GEO2 = "FINANCIAL SERVICES";
+
+    GEO0 = scan(GEO1, 1, "_");
+
+    SUB_INDUSTRY = upcase(strip(subindustry));
+    if SUB_INDUSTRY in ("N/A","NA","NULL","-","UNKNOWN","NONE") then SUB_INDUSTRY = "";
+
+    /* % text to 0-1 decimal ("95%" or 95 -> 0.95)                  */
+    /* if the source already holds decimals (0.95), remove the /100 */
+    /* check ExtraAE_V5 uses the same scale as AE_V5                */
+    PCT_EXISTING_SUPS_NUM = input(compress(pct_existing_sups, "% "), ?? 32.) / 100;
+    PCT_PROSPECT_SUPS_NUM = input(compress(pct_prospect_sups, "% "), ?? 32.) / 100;
+    format PCT_EXISTING_SUPS_NUM PCT_PROSPECT_SUPS_NUM percent8.1;
+
+    /* existing AE flag: 1 = existing AE, 0 = prospect AE              */
+    /* = 1 if sup_existing_cnt >= EXISTING_MIN OR pct existing > PCT   */
+    /* a missing input counts as not met; blank only when both missing */
+    if "&MAKE_EXISTING_FLAG" = "Y" and
+       (not missing(sup_existing_cnt) or not missing(PCT_EXISTING_SUPS_NUM)) then
+        EXISTING_AE_FLAG = (sup_existing_cnt >= &EXISTING_MIN
+                            or PCT_EXISTING_SUPS_NUM > &EXISTING_PCT);
+    else EXISTING_AE_FLAG = .;
+run;
+
+
+/****************************************************************/
+/* 0.5 - REMOVE AEs                                             */
+/****************************************************************/
+
+data AE_FLAGGED;
+    set AE_STD;
+    length AE_REMOVE_REASON $200;
+    AE_REMOVE_REASON = "";
+
+    if gone = 1 then
+        AE_REMOVE_REASON = catx(" + ", AE_REMOVE_REASON, "LEFT COMPANY");
+    if is_leadership = 1 then
+        AE_REMOVE_REASON = catx(" + ", AE_REMOVE_REASON, "LEADERSHIP");
+    if missing(GEO1) or missing(GEO2) then
+        AE_REMOVE_REASON = catx(" + ", AE_REMOVE_REASON, "MISSING GEO");
+    if index(GEO0,"CHAN") > 0 or index(GEO1,"CHAN") > 0 or index(GEO2,"CHAN") > 0 then
+        AE_REMOVE_REASON = catx(" + ", AE_REMOVE_REASON, "CHANNEL GEO");
+    if index(GEO1,"PLATI") > 0 or index(GEO2,"PLATI") > 0 then
+        AE_REMOVE_REASON = catx(" + ", AE_REMOVE_REASON, "PLATINUM GEO");
+run;
+
+data AE_STAGE AE_REMOVED;
+    set AE_FLAGGED;
+    if AE_REMOVE_REASON = "" then output AE_STAGE;
+    else output AE_REMOVED;
+run;
+
+data AE_STAGE;
+    set AE_STAGE;
+    drop AE_REMOVE_REASON;
+run;
+
+/* AE_V5 rows come before ExtraAE_V5 rows, so on a duplicate */
+/* employee_id the AE_V5 row is kept                         */
+proc sort data=AE_STAGE out=AE_CLEAN nodupkey dupout=AE_DUPS;
+    by employee_id;
+run;
+
+
+/****************************************************************/
+/* 0.6 - REMOVE ACCOUNTS (FIRST RULE THAT APPLIES)              */
+/****************************************************************/
+
+data ACC_STAGE ACC_EXCL;
+    set ACC_STD;
+    length ACC_EXCL_REASON $40;
+
+    if missing(GEO1) or missing(GEO2) then
+        ACC_EXCL_REASON = "1 MISSING GEO";
+    else if index(GEO0,"CHAN") > 0 or index(GEO1,"CHAN") > 0 or index(GEO2,"CHAN") > 0 then
+        ACC_EXCL_REASON = "2 CHANNEL GEO";
+    else if upcase(strip(account_status)) not in ("EXISTING CUSTOMER","PROSPECT") then
+        ACC_EXCL_REASON = "3 STATUS NOT KEPT";
+    else if is_platinum_account = 1 or index(GEO1,"PLATI") > 0 or index(GEO2,"PLATI") > 0 then
+        ACC_EXCL_REASON = "4 PLATINUM";
+    else ACC_EXCL_REASON = "";
+
+    if ACC_EXCL_REASON = "" then output ACC_STAGE;
+    else output ACC_EXCL;
+run;
+
+data ACC_STAGE;
+    set ACC_STAGE;
+    drop ACC_EXCL_REASON;
+run;
+
+proc sort data=ACC_STAGE out=ACC_CLEAN nodupkey dupout=ACC_DUPS;
+    by account_id;
+run;
+
+
+/****************************************************************/
+/* 0.7 - AE CHECK ON KEPT ACCOUNTS (NO ACCOUNT DROPPED)         */
+/* AE kept    -> ASSIGNED_AE_ID / ASSIGNED_AE filled            */
+/* AE removed -> left blank, reason shown in UNASSIGNED_REASON  */
+/****************************************************************/
+
+proc sql;
+    create table AE_RM_IDS as
+    select employee_id, max(AE_REMOVE_REASON) as AE_REMOVE_REASON length=200
+    from AE_REMOVED
+    where employee_id not in (select employee_id from AE_CLEAN)
+    group by employee_id;
+
+    create table ACC_ASSIGN as
+    select a.*,
+           case when missing(a.emp_id)                               then "NO AE IN SOURCE"
+                when a.emp_id in (select employee_id from AE_CLEAN)  then ""
+                when r.employee_id is not null                       then r.AE_REMOVE_REASON
+                else "AE NOT IN AE FILE" end as UNASSIGNED_REASON length=200
+    from ACC_CLEAN a
+         left join AE_RM_IDS r on a.emp_id = r.employee_id;
+quit;
+
+data ACC_ASSIGN;
+    set ACC_ASSIGN;
+    length ASSIGNED_AE_ID $32 ASSIGNED_AE $32;   /* text, same as emp_id */
+    if UNASSIGNED_REASON = "" then do;
+        ASSIGNED_AE_ID = emp_id;
+        ASSIGNED_AE    = current_ae;
+    end;
+run;
+
+
+/****************************************************************/
+/* 0.8 - FINAL TABLES + TERRITORY COVERAGE                      */
+/* NO_AE_IN_GEO1/2       = account territory has no kept AE     */
+/* NO_ACCOUNTS_IN_GEO1/2 = AE territory has no kept account     */
+/****************************************************************/
+
+proc sql;
+    create table ACCOUNT_PREPPED as
+    select a.*,
+           (a.GEO1 not in (select GEO1 from AE_CLEAN)) as NO_AE_IN_GEO1,
+           (a.GEO2 not in (select GEO2 from AE_CLEAN)) as NO_AE_IN_GEO2
+    from ACC_ASSIGN a;
+
+    create table AE_PREPPED as
+    select e.*,
+           coalesce(c.N, 0) as ASSIGNED_ACCOUNTS,
+           (e.GEO1 not in (select GEO1 from ACCOUNT_PREPPED)) as NO_ACCOUNTS_IN_GEO1,
+           (e.GEO2 not in (select GEO2 from ACCOUNT_PREPPED)) as NO_ACCOUNTS_IN_GEO2
+    from AE_CLEAN e
+         left join (select ASSIGNED_AE_ID, count(*) as N
+                    from ACCOUNT_PREPPED
+                    where not missing(ASSIGNED_AE_ID)
+                    group by ASSIGNED_AE_ID) c
+         on e.employee_id = c.ASSIGNED_AE_ID;
+quit;
+
+
+/****************************************************************/
+/* 0.9 - SUMMARY                                                */
+/****************************************************************/
+
+proc sql;
+    /* 0.9.1 why kept accounts have no AE */
+    create table C_UNASSIGNED as
+    select UNASSIGNED_REASON, count(*) as ACCOUNTS format=comma10.
+    from ACCOUNT_PREPPED
+    group by UNASSIGNED_REASON;
+
+    /* 0.9.2 totals - DIFFERENCE should be 0 on both rows */
+    create table C_TOTALS as
+    select "ACCOUNTS" as ITEM length=10,
+           count(*) as SOURCE,
+           (select count(*) from ACC_EXCL)        as REMOVED,
+           (select count(*) from ACC_DUPS)        as DUPLICATES,
+           (select count(*) from ACCOUNT_PREPPED) as KEPT
+    from ACC_STD
+    union all
+    select "AEs",
+           count(*),
+           (select count(*) from AE_REMOVED),
+           (select count(*) from AE_DUPS),
+           (select count(*) from AE_PREPPED)
+    from AE_STD;
+
+    /* 0.9.3 kept accounts by status */
+    create table C_KEPT_STATUS as
+    select account_status, count(*) as ACCOUNTS format=comma10.
+    from ACCOUNT_PREPPED
+    group by account_status;
+
+    /* 0.9.3b kept AEs by source file */
+    create table C_KEPT_AE_SOURCE as
+    select AE_SOURCE, count(*) as AES format=comma10.
+    from AE_PREPPED
+    group by AE_SOURCE;
+quit;
+
+
+/* 0.9.4 - 0.9.6 accounts, AEs and ratios per territory (flag = Y)  */
+/* full join so a territory with only accounts or only AEs still   */
+/* shows up (with 0) - ratios are blank when the territory has no  */
+/* AEs                                                             */
+
+proc sql;
+    create table C_GEO0 as
+    select coalesce(a.GEO0, e.GEO0)    as GEO0,
+           coalesce(a.ACCOUNTS, 0)     as ACCOUNTS          format=comma10.,
+           coalesce(a.PROSPECTS, 0)    as PROSPECTS         format=comma10.,
+           coalesce(a.EXISTING, 0)     as EXISTING_ACCOUNTS format=comma10.,
+           coalesce(e.AES, 0)          as AES               format=comma10.,
+           coalesce(e.EXISTING_AES, 0) as EXISTING_AES      format=comma10.,
+           coalesce(e.PROSPECT_AES, 0) as PROSPECT_AES      format=comma10.
+    from (select GEO0,
+                 count(*) as ACCOUNTS,
+                 sum(upcase(account_status) = "PROSPECT")          as PROSPECTS,
+                 sum(upcase(account_status) = "EXISTING CUSTOMER") as EXISTING
+          from ACCOUNT_PREPPED group by GEO0) a
+         full join
+         (select GEO0,
+                 count(*) as AES,
+                 sum(EXISTING_AE_FLAG = 1) as EXISTING_AES,
+                 sum(EXISTING_AE_FLAG = 0) as PROSPECT_AES
+          from AE_PREPPED group by GEO0) e
+         on a.GEO0 = e.GEO0
+    where "&MAKE_EXISTING_FLAG" = "Y"
+    order by GEO0;
+
+    create table C_GEO1 as
+    select coalesce(a.GEO1, e.GEO1)    as GEO1,
+           coalesce(a.ACCOUNTS, 0)     as ACCOUNTS          format=comma10.,
+           coalesce(a.PROSPECTS, 0)    as PROSPECTS         format=comma10.,
+           coalesce(a.EXISTING, 0)     as EXISTING_ACCOUNTS format=comma10.,
+           coalesce(e.AES, 0)          as AES               format=comma10.,
+           coalesce(e.EXISTING_AES, 0) as EXISTING_AES      format=comma10.,
+           coalesce(e.PROSPECT_AES, 0) as PROSPECT_AES      format=comma10.
+    from (select GEO1,
+                 count(*) as ACCOUNTS,
+                 sum(upcase(account_status) = "PROSPECT")          as PROSPECTS,
+                 sum(upcase(account_status) = "EXISTING CUSTOMER") as EXISTING
+          from ACCOUNT_PREPPED group by GEO1) a
+         full join
+         (select GEO1,
+                 count(*) as AES,
+                 sum(EXISTING_AE_FLAG = 1) as EXISTING_AES,
+                 sum(EXISTING_AE_FLAG = 0) as PROSPECT_AES
+          from AE_PREPPED group by GEO1) e
+         on a.GEO1 = e.GEO1
+    where "&MAKE_EXISTING_FLAG" = "Y"
+    order by GEO1;
+
+    create table C_GEO2 as
+    select coalesce(a.GEO2, e.GEO2)    as GEO2,
+           coalesce(a.ACCOUNTS, 0)     as ACCOUNTS          format=comma10.,
+           coalesce(a.PROSPECTS, 0)    as PROSPECTS         format=comma10.,
+           coalesce(a.EXISTING, 0)     as EXISTING_ACCOUNTS format=comma10.,
+           coalesce(e.AES, 0)          as AES               format=comma10.,
+           coalesce(e.EXISTING_AES, 0) as EXISTING_AES      format=comma10.,
+           coalesce(e.PROSPECT_AES, 0) as PROSPECT_AES      format=comma10.
+    from (select GEO2,
+                 count(*) as ACCOUNTS,
+                 sum(upcase(account_status) = "PROSPECT")          as PROSPECTS,
+                 sum(upcase(account_status) = "EXISTING CUSTOMER") as EXISTING
+          from ACCOUNT_PREPPED group by GEO2) a
+         full join
+         (select GEO2,
+                 count(*) as AES,
+                 sum(EXISTING_AE_FLAG = 1) as EXISTING_AES,
+                 sum(EXISTING_AE_FLAG = 0) as PROSPECT_AES
+          from AE_PREPPED group by GEO2) e
+         on a.GEO2 = e.GEO2
+    where "&MAKE_EXISTING_FLAG" = "Y"
+    order by GEO2;
+quit;
+
+/* add the ratios - blank when there is no AE to divide by */
+data C_GEO0;
+    set C_GEO0;
+    if AES          > 0 then ACCOUNTS_PER_AE           = ACCOUNTS / AES;
+    if EXISTING_AES > 0 then EXISTING_PER_EXISTING_AE  = EXISTING_ACCOUNTS / EXISTING_AES;
+    if PROSPECT_AES > 0 then PROSPECTS_PER_PROSPECT_AE = PROSPECTS / PROSPECT_AES;
+    format ACCOUNTS_PER_AE EXISTING_PER_EXISTING_AE PROSPECTS_PER_PROSPECT_AE 8.1;
+run;
+
+data C_GEO1;
+    set C_GEO1;
+    if AES          > 0 then ACCOUNTS_PER_AE           = ACCOUNTS / AES;
+    if EXISTING_AES > 0 then EXISTING_PER_EXISTING_AE  = EXISTING_ACCOUNTS / EXISTING_AES;
+    if PROSPECT_AES > 0 then PROSPECTS_PER_PROSPECT_AE = PROSPECTS / PROSPECT_AES;
+    format ACCOUNTS_PER_AE EXISTING_PER_EXISTING_AE PROSPECTS_PER_PROSPECT_AE 8.1;
+run;
+
+data C_GEO2;
+    set C_GEO2;
+    if AES          > 0 then ACCOUNTS_PER_AE           = ACCOUNTS / AES;
+    if EXISTING_AES > 0 then EXISTING_PER_EXISTING_AE  = EXISTING_ACCOUNTS / EXISTING_AES;
+    if PROSPECT_AES > 0 then PROSPECTS_PER_PROSPECT_AE = PROSPECTS / PROSPECT_AES;
+    format ACCOUNTS_PER_AE EXISTING_PER_EXISTING_AE PROSPECTS_PER_PROSPECT_AE 8.1;
+run;
+
+data C_TOTALS;
+    set C_TOTALS;
+    DIFFERENCE = SOURCE - REMOVED - DUPLICATES - KEPT;
+    format SOURCE REMOVED DUPLICATES KEPT DIFFERENCE comma10.;
+run;
+
+title "0.9.1 KEPT ACCOUNTS - WHY NO AE - BLANK MEANS ASSIGNED";
+proc print data=C_UNASSIGNED noobs; sum ACCOUNTS; run;
+
+title "0.9.2 TOTALS - SOURCE, REMOVED, DUPLICATES, KEPT";
+proc print data=C_TOTALS noobs; run;
+
+title "0.9.3 KEPT ACCOUNTS BY STATUS";
+proc print data=C_KEPT_STATUS noobs; sum ACCOUNTS; run;
+
+title "0.9.3b KEPT AEs BY SOURCE FILE";
+proc print data=C_KEPT_AE_SOURCE noobs; sum AES; run;
+
+/* 0.9.4 - 0.9.6 print only when MAKE_EXISTING_FLAG = Y (tables are empty otherwise) */
+title "0.9.4 GEO0 - ACCOUNTS, AEs AND RATIOS (EXISTING AE = SUP_EXISTING_CNT >= &EXISTING_MIN OR PCT EXISTING > &EXISTING_PCT)";
+proc print data=C_GEO0 noobs;
+    sum ACCOUNTS PROSPECTS EXISTING_ACCOUNTS AES EXISTING_AES PROSPECT_AES;
+run;
+
+title "0.9.5 GEO1 - ACCOUNTS, AEs AND RATIOS (EXISTING AE = SUP_EXISTING_CNT >= &EXISTING_MIN OR PCT EXISTING > &EXISTING_PCT)";
+proc print data=C_GEO1 noobs;
+    sum ACCOUNTS PROSPECTS EXISTING_ACCOUNTS AES EXISTING_AES PROSPECT_AES;
+run;
+
+title "0.9.6 GEO2 - ACCOUNTS, AEs AND RATIOS (EXISTING AE = SUP_EXISTING_CNT >= &EXISTING_MIN OR PCT EXISTING > &EXISTING_PCT)";
+proc print data=C_GEO2 noobs;
+    sum ACCOUNTS PROSPECTS EXISTING_ACCOUNTS AES EXISTING_AES PROSPECT_AES;
+run;
+title;
+
+
+/****************************************************************/
+/* 0.10 - SPLIT INTO EXISTING AND PROSPECT DATASETS             */
+/* Accounts : by account_status                                 */
+/* AEs      : by EXISTING_AE_FLAG (1 = existing, 0 = prospect)  */
+/*            AEs with a blank flag go to neither table         */
+/****************************************************************/
+
+data ACCOUNT_EXISTING ACCOUNT_PROSPECT;
+    set ACCOUNT_PREPPED;
+    if upcase(strip(account_status)) = "EXISTING CUSTOMER" then output ACCOUNT_EXISTING;
+    else if upcase(strip(account_status)) = "PROSPECT"     then output ACCOUNT_PROSPECT;
+run;
+
+data AE_EXISTING AE_PROSPECT;
+    set AE_PREPPED;
+    if EXISTING_AE_FLAG = 1      then output AE_EXISTING;
+    else if EXISTING_AE_FLAG = 0 then output AE_PROSPECT;
+run;
+
+/* 0.10.1 split check - EXISTING + PROSPECT should equal ALL     */
+/* (AE BLANK_FLAG shows AEs with a blank flag, in neither table) */
+proc sql;
+    create table C_SPLIT as
+    select "ACCOUNTS" as ITEM length=10,
+           (select count(*) from ACCOUNT_PREPPED)  as ALL_ROWS,
+           (select count(*) from ACCOUNT_EXISTING) as EXISTING,
+           (select count(*) from ACCOUNT_PROSPECT) as PROSPECT
+    from ACCOUNT_PREPPED(obs=1)
+    union all
+    select "AEs",
+           (select count(*) from AE_PREPPED),
+           (select count(*) from AE_EXISTING),
+           (select count(*) from AE_PROSPECT)
+    from AE_PREPPED(obs=1);
+quit;
+
+data C_SPLIT;
+    set C_SPLIT;
+    NOT_IN_EITHER = ALL_ROWS - EXISTING - PROSPECT;
+    format ALL_ROWS EXISTING PROSPECT NOT_IN_EITHER comma10.;
+run;
+
+title "0.10.1 SPLIT CHECK - EXISTING + PROSPECT + NOT_IN_EITHER = ALL_ROWS";
+proc print data=C_SPLIT noobs; run;
+title;
+
+
+/****************************************************************/
+/* 0.11 - SAVE TO CAS (REPLACES THE EXISTING TABLES)            */
+/****************************************************************/
+
+%macro SAVE_CAS(src, tgt);
+    droptable casdata="&tgt" incaslib="GCS Operations - Public (DNFS)" quiet;
+    load data=&src outcaslib="GCS Operations - Public (DNFS)"
+         casout="&tgt" promote;
+    save casdata="&tgt" incaslib="GCS Operations - Public (DNFS)"
+         outcaslib="GCS Operations - Public (DNFS)" casout="&tgt" replace;
+%mend SAVE_CAS;
+
+proc casutil sessref=Tasia1;
+    %SAVE_CAS(ACCOUNT_PREPPED,  ACCOUNT_V5_PREPPED)
+    %SAVE_CAS(AE_PREPPED,       AE_V5_PREPPED)
+    %SAVE_CAS(ACCOUNT_EXISTING, ACCOUNT_V5_EXISTING)
+    %SAVE_CAS(AE_EXISTING,      AE_V5_EXISTING)
+    %SAVE_CAS(ACCOUNT_PROSPECT, ACCOUNT_V5_PROSPECT)
+    %SAVE_CAS(AE_PROSPECT,      AE_V5_PROSPECT)
+quit;
+
+/* 0.11.1 row counts should match KEPT in 0.9.2 and the split in 0.10.1 */
+proc sql;
+    create table C_SAVED as
+    select "ACCOUNT_V5_PREPPED" as TABLE_NAME length=40, count(*) as ROWS format=comma10.
+    from GCS.ACCOUNT_V5_PREPPED
+    union all select "AE_V5_PREPPED",       count(*) from GCS.AE_V5_PREPPED
+    union all select "ACCOUNT_V5_EXISTING", count(*) from GCS.ACCOUNT_V5_EXISTING
+    union all select "AE_V5_EXISTING",      count(*) from GCS.AE_V5_EXISTING
+    union all select "ACCOUNT_V5_PROSPECT", count(*) from GCS.ACCOUNT_V5_PROSPECT
+    union all select "AE_V5_PROSPECT",      count(*) from GCS.AE_V5_PROSPECT;
+quit;
+
+title "0.11.1 SAVED TO CAS - ROW COUNTS";
+proc print data=C_SAVED noobs; run;
+title;
+
+/* end of step 0 - data prep and summary */
+
+
+/****************************************************************/
+/* AE MIX - EXISTING CUSTOMERS VS PROSPECTS THEY HOLD           */
+/* (kept accounts)                                              */
+/****************************************************************/
+
+proc sql;
+    create table AE_MIX as
+    select e.employee_id, e.employee_name, e.AE_SOURCE, e.GEO0, e.GEO1, e.GEO2,
+           coalesce(a.EXISTING_ACCOUNTS, 0) as EXISTING_ACCOUNTS,
+           coalesce(a.PROSPECT_ACCOUNTS, 0) as PROSPECT_ACCOUNTS,
+           case when calculated EXISTING_ACCOUNTS > 0
+                 and calculated PROSPECT_ACCOUNTS > 0 then "1 BOTH"
+                when calculated EXISTING_ACCOUNTS > 0 then "2 EXISTING ONLY"
+                when calculated PROSPECT_ACCOUNTS > 0 then "3 PROSPECT ONLY"
+                else "4 NO ACCOUNTS" end as AE_MIX length=20
+    from GCS.AE_V5_PREPPED e
+         left join
+         (select ASSIGNED_AE_ID,
+                 sum(upcase(account_status) = "EXISTING CUSTOMER") as EXISTING_ACCOUNTS,
+                 sum(upcase(account_status) = "PROSPECT")          as PROSPECT_ACCOUNTS
+          from GCS.ACCOUNT_V5_PREPPED
+          where not missing(ASSIGNED_AE_ID)
+          group by ASSIGNED_AE_ID) a
+         on e.employee_id = a.ASSIGNED_AE_ID
+    order by AE_MIX, employee_name;
+
+    create table AE_MIX_COUNT as
+    select AE_MIX,
+           count(*)               as AES,
+           sum(EXISTING_ACCOUNTS) as EXISTING_ACCOUNTS,
+           sum(PROSPECT_ACCOUNTS) as PROSPECT_ACCOUNTS
+    from AE_MIX
+    group by AE_MIX;
+quit;
+
+title "COUNT OF AEs - BOTH / EXISTING ONLY / PROSPECT ONLY / NO ACCOUNTS";
+proc print data=AE_MIX_COUNT noobs;
+    sum AES EXISTING_ACCOUNTS PROSPECT_ACCOUNTS;
+run;
+
+title "AE LIST - EXISTING AND PROSPECT ACCOUNTS PER AE (FIRST 20)";
+proc print data=AE_MIX(obs=20) noobs;
+run;
+title;
