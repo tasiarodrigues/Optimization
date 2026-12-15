@@ -1,0 +1,1312 @@
+/*==============================================================*/
+/* RS OPTIMISATION - V1                                         */
+/*                                                              */
+/*   source : RPT_CSM_RENEWA  (accounts, SUP level)             */
+/*            RS              (renewal specialists)             */
+/*            OPT_CSM_ACCOUNT_VERSIONS_V9 (CSM for the CSM mix) */
+/*            (GCS Operations - Public (DNFS))                  */
+/*   output : OPT_RS_ACCOUNT_VERSIONS_V1                        */
+/*            OPT_RS_VERSIONS_V1                                */
+/*            OPT_RS_KPI_SUMMARY_V1                             */
+/*                                                              */
+/*   GROUP HIERARCHY (first match wins) :                       */
+/*     1  Geo 2 / Geo 3 is EMEA/AP       -> Thomas Tribe        */
+/*     2  Geo 1 = Financial Services     -> Cammie Dunnagan     */
+/*     3  Geo 1 = Public Sector          -> Marie Lowman        */
+/*     4  Geo 1 = Commercial             -> Geoff Lyons         */
+/*     5  everything else                -> unassigned          */
+/*        (Leslie team - on hold for clarity)                   */
+/*     Channel accounts are removed before anything else.       */
+/*                                                              */
+/*   GOAL (per group) : every RS close to the group average     */
+/*          on accounts and 2027 revenue                        */
+/*          + small penalty per distinct CSM an RS works with   */
+/*                                                              */
+/*   run order : whole program the first time                   */
+/*               new scenario : change STEP 2, run STEP 2 - 5   */
+/*               STEP 6 : compare saved versions any time       */
+/*==============================================================*/
+
+options obs=max replace nosyntaxcheck validvarname=any;
+%let syscc=0;
+
+
+/*==============================================================*/
+/* STEP 0 - SESSION + LOAD + PREP                               */
+/*==============================================================*/
+
+%macro cas_start;
+    %if %sysfunc(sessfound(Tasia1)) = 0 %then %do;
+        cas Tasia1;
+    %end;
+    %else %do;
+        options sessref=Tasia1;
+    %end;
+%mend;
+%cas_start;
+
+%let SRC_LIB = GCS Operations - Public (DNFS);
+
+libname CU  cas sessref=Tasia1 caslib="casuser"   datalimit=all;
+libname GCS cas sessref=Tasia1 caslib="&SRC_LIB" datalimit=all;
+
+/* ---- LOOKUP BLOCK ---- */
+%let TABLE_SUFFIX = V1;
+%let ACC_TBL      = RPT_CSM_RENEWA;
+%let RS_TBL       = RS;
+%let CSM_TBL      = OPT_CSM_ACCOUNT_VERSIONS_V9;
+%let CSM_VERSION  = 1;                   /* CSM optimisation version used for the CSM mix */
+
+%let DIR_EMEAAP   = Thomas Tribe;        /* group 1 */
+%let DIR_FS       = Cammie Dunnagan;     /* group 2 */
+%let DIR_PS       = Marie Lowman;        /* group 3 */
+%let DIR_COM      = Geoff Lyons;         /* group 4 */
+
+/* EMEA/AP test on Geo 2 and Geo 3 (upper case) */
+%let EMEAAP_PRX   = /EMEA|\bAPAC\b|\bAP\b|\bMETA\b|JAPAN/;
+
+
+/* 0.1 MACROS */
+
+%macro load_if_needed(tbl);
+    proc cas;
+        table.tableExists result=r / caslib="&SRC_LIB" name="&tbl";
+        if r.exists = 0 then
+            table.loadTable / caslib="&SRC_LIB" path="&tbl..sashdat"
+                casOut={caslib="&SRC_LIB" name="&tbl" promote=true};
+        else print "NOTE: &tbl already in memory";
+    quit;
+%mend;
+
+%macro load_master(tbl);
+    %global _FOUND;
+    %let _FOUND = 0;
+    %if not %sysfunc(exist(GCS.&tbl)) %then %do;
+        proc cas;
+            table.fileInfo result=R status=S / caslib="&SRC_LIB" path="&tbl..sashdat";
+            if S.severity = 0 then do;
+                if dim(R["FileInfo"]) > 0 then symputx("_FOUND", 1);
+            end;
+        quit;
+        %if &_FOUND = 1 %then %do;
+            proc casutil incaslib="&SRC_LIB" outcaslib="&SRC_LIB";
+                load casdata="&tbl..sashdat" casout="&tbl" promote;
+            quit;
+            %put NOTE: &tbl loaded from disk.;
+        %end;
+        %else %put NOTE: &tbl not saved yet.;
+    %end;
+    %else %put NOTE: &tbl already in memory.;
+%mend;
+
+%macro clean_copy(tbl, out);
+    proc cas;
+        table.columnInfo result=ci / table={caslib="&SRC_LIB" name="&tbl"};
+        saveresult ci dataout=work.&out._cols;
+    quit;
+
+    data work.&out._colmap(keep=ID Column NewName Renamed);
+        length Column $256 base $256 NewName $32 KeyU $32;
+        if _n_ = 1 then do;
+            declare hash h(); h.defineKey('KeyU'); h.defineDone();
+        end;
+        set work.&out._cols(keep=ID Column);
+        base = prxchange('s/[^A-Za-z0-9]+/_/', -1, strip(Column));
+        base = prxchange('s/^_+|_+$//', -1, strip(base));
+        if base = ' ' then base = cats('COL', ID);
+        if anydigit(substr(base,1,1)) = 1 then base = cats('C_', base);
+        NewName = substr(base, 1, 32);
+        KeyU = upcase(NewName);
+        n = 1;
+        do while (h.find() = 0);
+            n + 1;
+            NewName = cats(substr(base, 1, 32 - length(cats('_', n))), '_', n);
+            KeyU = upcase(NewName);
+        end;
+        h.add();
+        Renamed = (strip(NewName) ne strip(Column));
+    run;
+
+    proc cas;
+        table.partition /
+            table={caslib="&SRC_LIB" name="&tbl"}
+            casout={caslib="casuser" name="&out" replace=true};
+    quit;
+
+    filename _ren temp;
+    data _null_;
+        file _ren lrecl=1000;
+        set work.&out._colmap(where=(Renamed=1)) end=eof;
+        length line $600;
+        if _n_ = 1 then do;
+            put 'proc cas;';
+            put "  table.alterTable / caslib='casuser' name='&out' columns={";
+            line = cats('    {name="', strip(Column), '", rename="', strip(NewName), '"}');
+        end;
+        else line = cats('   ,{name="', strip(Column), '", rename="', strip(NewName), '"}');
+        put line;
+        if eof then do;
+            put '  };';
+            put 'quit;';
+        end;
+    run;
+    %include _ren;
+    filename _ren clear;
+%mend;
+
+
+/* 0.2 LOAD + CLEAN COPIES */
+%load_if_needed(&ACC_TBL);
+%load_if_needed(&RS_TBL);
+%clean_copy(&ACC_TBL, RS_ACCT_SRC);
+%clean_copy(&RS_TBL,  RS_LIST_SRC);
+%load_master(&CSM_TBL);
+
+data _null_;
+    if not exist("GCS.&CSM_TBL") then do;
+        put "ERROR: &CSM_TBL not found - the CSM mix needs it. Stopped.";
+        abort cancel;
+    end;
+run;
+
+
+/* 0.3 GROUPS */
+data work.S0_GROUP;
+    length GROUP_IDX 8 GROUP_DIRECTOR RS_GROUP $40;
+    GROUP_IDX = 1; GROUP_DIRECTOR = "&DIR_EMEAAP"; RS_GROUP = "EMEA/APAC";                   output;
+    GROUP_IDX = 2; GROUP_DIRECTOR = "&DIR_FS";     RS_GROUP = "Americas Financial Services"; output;
+    GROUP_IDX = 3; GROUP_DIRECTOR = "&DIR_PS";     RS_GROUP = "Americas Public Sector";      output;
+    GROUP_IDX = 4; GROUP_DIRECTOR = "&DIR_COM";    RS_GROUP = "Americas Commercial";         output;
+run;
+
+
+/* 0.4 CSM FOR THE CSM MIX - CSM version &CSM_VERSION, SUP rows only */
+data work._S0CM;
+    length CSM_FOR_MIX $40;
+    set GCS.&CSM_TBL(keep=VERSION ACCOUNT_ID ACCOUNT_LEVEL RECOMMENDED_CSM
+                     where=(VERSION = &CSM_VERSION));
+    if upcase(strip(ACCOUNT_LEVEL)) = 'SUP';
+    SUP_KEY     = input(strip(vvalue(ACCOUNT_ID)), ?? best32.);   /* text or number IDs */
+    CSM_FOR_MIX = strip(RECOMMENDED_CSM);
+    if not missing(SUP_KEY);
+    keep SUP_KEY CSM_FOR_MIX;
+run;
+
+proc sort data=work._S0CM out=work.S0_CSM_MAP nodupkey; by SUP_KEY; run;
+
+data _null_;
+    if 0 then set work.S0_CSM_MAP nobs=N;
+    if N = 0 then do;
+        put "ERROR: no SUP rows for CSM version &CSM_VERSION in &CSM_TBL - stopped.";
+        abort cancel;
+    end;
+    else put "NOTE: " N "SUP accounts found in CSM version &CSM_VERSION..";
+    stop;
+run;
+
+
+/* 0.5 ACCOUNTS - remove Channels, group hierarchy, revenue, CSM */
+data work._S0A;
+    length GROUP_RULE GROUP_IDX 8 GROUP_DIRECTOR RS_GROUP $40 UNASSIGNED_REASON $60
+           ORIGINAL_RS CSM_FOR_MIX $40 REVENUE_2027 IN_SCOPE_FLAG SUP_KEY 8
+           _G1 _G2 _G3 $80;
+    if _N_ = 1 then do;
+        declare hash C(dataset:'work.S0_CSM_MAP');
+        C.defineKey('SUP_KEY'); C.defineData('CSM_FOR_MIX'); C.defineDone();
+    end;
+    set CU.RS_ACCT_SRC;
+    _G1 = upcase(strip(Geo_1_new));
+    _G2 = upcase(strip(Geo_2_new));
+    _G3 = upcase(strip(Geo_3_new));
+
+    /* Channel accounts removed */
+    if index(_G1, 'CHANNEL') > 0 then delete;
+
+    REVENUE_2027 = coalesce(ERR_TOTAL_Forecast_2027_Invoiced, 0);
+    ORIGINAL_RS  = strip(C_2026_RS);
+    call missing(UNASSIGNED_REASON);
+
+    /* hierarchy - first match wins */
+    if prxmatch("&EMEAAP_PRX", _G2) > 0 or prxmatch("&EMEAAP_PRX", _G3) > 0 then do;
+        GROUP_RULE = 1; GROUP_DIRECTOR = "&DIR_EMEAAP"; RS_GROUP = "EMEA/APAC";
+    end;
+    else if _G1 = 'FINANCIAL SERVICES' then do;
+        GROUP_RULE = 2; GROUP_DIRECTOR = "&DIR_FS";     RS_GROUP = "Americas Financial Services";
+    end;
+    else if _G1 = 'PUBLIC SECTOR' then do;
+        GROUP_RULE = 3; GROUP_DIRECTOR = "&DIR_PS";     RS_GROUP = "Americas Public Sector";
+    end;
+    else if _G1 = 'COMMERCIAL' then do;
+        GROUP_RULE = 4; GROUP_DIRECTOR = "&DIR_COM";    RS_GROUP = "Americas Commercial";
+    end;
+    else do;
+        GROUP_RULE = 5; call missing(GROUP_DIRECTOR);
+        RS_GROUP          = "Unassigned";
+        UNASSIGNED_REASON = "Leslie's team (on hold for clarity)";
+    end;
+
+    GROUP_IDX     = ifn(GROUP_RULE < 5, GROUP_RULE, .);
+    IN_SCOPE_FLAG = (GROUP_RULE < 5);
+
+    SUP_KEY = SUP_ID;
+    if C.find() ne 0 then call missing(CSM_FOR_MIX);
+
+    drop _G1 _G2 _G3 SUP_KEY;
+run;
+
+/* GUARD - one row per SUP_ID */
+proc sort data=work._S0A out=work._S0B nodupkey dupout=work.S0_DUP_ACC; by SUP_ID; run;
+
+data _null_;
+    if 0 then set work.S0_DUP_ACC nobs=N;
+    if N > 0 then do;
+        put "ERROR: " N "duplicate SUP_IDs in &ACC_TBL - stopped.";
+        abort cancel;
+    end;
+    stop;
+run;
+
+data work._S0B;
+    set work._S0B;
+    ACCOUNT_IDX = _N_;
+run;
+
+/* CSM index (for the CSM mix) */
+proc sort data=work._S0B(keep=CSM_FOR_MIX where=(not missing(CSM_FOR_MIX)))
+          out=work.S0_CSM nodupkey;
+    by CSM_FOR_MIX;
+run;
+
+data work.S0_CSM;
+    set work.S0_CSM;
+    CSM_IDX = _N_;
+run;
+
+data work.S0_ACC;
+    if 0 then set work.S0_CSM;
+    if _N_ = 1 then do;
+        declare hash K(dataset:'work.S0_CSM');
+        K.defineKey('CSM_FOR_MIX'); K.defineData('CSM_IDX'); K.defineDone();
+    end;
+    set work._S0B;
+    if missing(CSM_FOR_MIX) or K.find() ne 0 then CSM_IDX = 0;
+    HAS_CSM = (CSM_IDX > 0);
+run;
+
+
+/* 0.6 RS LIST - drop blank rows, attach group by Director */
+data work._S0R;
+    if 0 then set work.S0_GROUP;
+    if _N_ = 1 then do;
+        declare hash G(dataset:'work.S0_GROUP');
+        G.defineKey('GROUP_DIRECTOR'); G.defineData('GROUP_IDX', 'RS_GROUP'); G.defineDone();
+    end;
+    length RS_NAME COUNTRY RS_REGION RS_SEGMENT $40;
+    set CU.RS_LIST_SRC(rename=(Rs_Name=_RSN Country=_CTRY Director=_DIR region=_REG E=_SEG));
+    RS_NAME = strip(_RSN);
+    if missing(RS_NAME) then delete;
+    GROUP_DIRECTOR = strip(_DIR);
+    COUNTRY        = strip(_CTRY);
+    RS_REGION      = strip(_REG);
+    RS_SEGMENT     = strip(_SEG);
+    call missing(GROUP_IDX, RS_GROUP);
+    if G.find() ne 0 then do;
+        put "WARNING: RS " RS_NAME "has director " GROUP_DIRECTOR "- not one of the 4 groups, left out.";
+        delete;
+    end;
+    keep RS_NAME COUNTRY RS_REGION RS_SEGMENT GROUP_DIRECTOR GROUP_IDX RS_GROUP;
+run;
+
+/* GUARD - RS names unique */
+proc sort data=work._S0R out=work._S0R2 nodupkey dupout=work.S0_DUP_RS; by RS_NAME; run;
+
+data _null_;
+    if 0 then set work.S0_DUP_RS nobs=N;
+    if N > 0 then do;
+        put "ERROR: " N "duplicate RS names in &RS_TBL - stopped.";
+        abort cancel;
+    end;
+    stop;
+run;
+
+proc sort data=work._S0R2; by GROUP_IDX RS_NAME; run;
+
+data work.S0_RS;
+    set work._S0R2;
+    RS_IDX = _N_;
+run;
+
+
+
+
+/*==============================================================*/
+/* STEP 1 - PREP CHECK                                          */
+/*==============================================================*/
+
+proc summary data=work.S0_ACC missing nway;
+    class GROUP_RULE GROUP_IDX RS_GROUP GROUP_DIRECTOR;
+    var REVENUE_2027 HAS_CSM;
+    output out=work._P1A(drop=_TYPE_ rename=(_FREQ_=ACCOUNTS)) sum=REVENUE_2027 ACCOUNTS_WITH_CSM;
+run;
+
+proc summary data=work.S0_RS nway;
+    class GROUP_IDX;
+    output out=work._P1R(drop=_TYPE_ rename=(_FREQ_=N_RS));
+run;
+
+proc sort data=work._P1A; by GROUP_IDX; run;
+
+data work.P1_SUMMARY;
+    merge work._P1A(in=A) work._P1R;
+    by GROUP_IDX;
+    if A;
+    N_RS = coalesce(N_RS, 0);
+    if N_RS > 0 then do;
+        AVG_ACCTS_PER_RS = ACCOUNTS     / N_RS;
+        AVG_REV_PER_RS   = REVENUE_2027 / N_RS;
+    end;
+    format REVENUE_2027 AVG_REV_PER_RS comma20. AVG_ACCTS_PER_RS 8.1;
+run;
+
+proc sort data=work.P1_SUMMARY; by GROUP_RULE; run;
+
+data _null_;
+    set work.P1_SUMMARY end=LAST;
+    N_BAD + (GROUP_RULE < 5 and ACCOUNTS > 0 and N_RS = 0);
+    if LAST and N_BAD > 0 then do;
+        put "ERROR: " N_BAD "groups have accounts but no RS - stopped.";
+        abort cancel;
+    end;
+run;
+
+title "STEP 1 - ACCOUNTS BY GROUP (Channel accounts removed)";
+proc print data=work.P1_SUMMARY noobs label;
+    var GROUP_RULE RS_GROUP GROUP_DIRECTOR N_RS ACCOUNTS ACCOUNTS_WITH_CSM
+        REVENUE_2027 AVG_ACCTS_PER_RS AVG_REV_PER_RS;
+    sum N_RS ACCOUNTS ACCOUNTS_WITH_CSM REVENUE_2027;
+    label GROUP_RULE        = "Rule"
+          ACCOUNTS_WITH_CSM = "Accounts with a CSM"
+          REVENUE_2027      = "2027 revenue"
+          AVG_ACCTS_PER_RS  = "Avg accounts per RS"
+          AVG_REV_PER_RS    = "Avg revenue per RS";
+run;
+
+title "STEP 1 - UNASSIGNED ACCOUNTS (Leslie team) BY GEO";
+proc freq data=work.S0_ACC(where=(GROUP_RULE = 5));
+    tables Geo_1_new*Geo_2_new / list missing nocum;
+run;
+
+title "STEP 1 - RS BY GROUP";
+proc freq data=work.S0_RS;
+    tables RS_GROUP*GROUP_DIRECTOR / list missing nocum;
+run;
+title;
+
+
+
+
+/*==============================================================*/
+/* STEP 2 - CONTROL BLOCK                                       */
+/*   every rule : *_ON = 1 (on) or 0 (off)                      */
+/*==============================================================*/
+
+options obs=max replace nosyntaxcheck;
+%let syscc=0;
+
+/* ---- SET SCENARIO HERE ---- */
+%let VERSION        = 1;               /* whole number >= 1                      */
+%let SCENARIO_NAME  = Version 1;       /* max 40 chars, no commas / semicolons   */
+
+/* goal weights (1 = normal) */
+%let W_ACC          = 1;               /* keep account counts even               */
+%let W_REV          = 1;               /* keep 2027 revenue even                 */
+
+/* CSM mix : cost per distinct CSM an RS works with                            */
+/*   0.05 = one extra CSM counts as much as being 5% off the group average     */
+%let CSM_PEN_ON     = 1;   %let CSM_PENALTY  = 0.05;
+
+/* hard bands around the group average                                          */
+%let ACC_BAND_ON    = 1;   %let ACC_BAND_PCT = 15;    /* accounts : +/- 15%    */
+%let REV_BAND_ON    = 1;   %let REV_BAND_PCT = 20;    /* revenue  : +/- 20%    */
+
+/* every RS gets at least one account                                           */
+%let ALL_RS_USED_ON = 1;
+
+/* groups to solve : ALL, or numbers                                            */
+/*   1 = EMEA/APAC  2 = Americas FS  3 = Americas PS  4 = Americas Commercial   */
+%let RUN_GROUPS     = ALL;
+
+%let MAXTIME        = 600;             /* solver seconds per group               */
+%let GAP            = 0.01;            /* solver relative gap                    */
+%let NTHREADS       = 4;
+
+
+/* 2.1 VALIDATE SETTINGS */
+data _null_;
+    length _RG $200 _W $10;
+    N_ERR = 0;
+    if &VERSION < 1 or &VERSION ne int(&VERSION) then do;
+        put "ERROR: VERSION must be a whole number of 1 or more."; N_ERR + 1;
+    end;
+    array _F[4] _temporary_ (&CSM_PEN_ON &ACC_BAND_ON &REV_BAND_ON &ALL_RS_USED_ON);
+    do I = 1 to 4;
+        if _F[I] not in (0, 1) then do;
+            put "ERROR: every *_ON setting must be 0 or 1."; N_ERR + 1;
+        end;
+    end;
+    if &W_ACC < 0 or &W_REV < 0 then do;
+        put "ERROR: W_ACC and W_REV must be >= 0."; N_ERR + 1;
+    end;
+    if &W_ACC = 0 and &W_REV = 0 then do;
+        put "ERROR: W_ACC and W_REV cannot both be 0."; N_ERR + 1;
+    end;
+    if &CSM_PENALTY < 0 then do;
+        put "ERROR: CSM_PENALTY must be >= 0."; N_ERR + 1;
+    end;
+    if &ACC_BAND_ON = 1 and not (0 < &ACC_BAND_PCT < 100) then do;
+        put "ERROR: ACC_BAND_PCT must be between 0 and 100."; N_ERR + 1;
+    end;
+    if &REV_BAND_ON = 1 and not (0 < &REV_BAND_PCT < 100) then do;
+        put "ERROR: REV_BAND_PCT must be between 0 and 100."; N_ERR + 1;
+    end;
+    _RG = upcase(strip("&RUN_GROUPS"));
+    if _RG ne "ALL" then do _K = 1 to countw(_RG, ' ');
+        _W = scan(_RG, _K, ' ');
+        if _W not in ('1', '2', '3', '4') then do;
+            put "ERROR: RUN_GROUPS must be ALL or numbers 1-4."; N_ERR + 1;
+        end;
+    end;
+    if &NTHREADS < 1 or &NTHREADS ne int(&NTHREADS) then do;
+        put "ERROR: NTHREADS must be a whole number of 1 or more."; N_ERR + 1;
+    end;
+    if N_ERR > 0 then do;
+        put "ERROR: fix the control block - Step 2 stopped.";
+        abort cancel;
+    end;
+    else put "NOTE: settings valid.";
+run;
+
+
+/* 2.2 ACCOUNTS IN THIS RUN */
+data work.P2_ACC;
+    set work.S0_ACC;
+    IN_RUN = 0;
+    if IN_SCOPE_FLAG = 1 then
+        IN_RUN = (upcase(strip("&RUN_GROUPS")) = "ALL"
+                  or indexw("&RUN_GROUPS", strip(put(GROUP_IDX, 1.))) > 0);
+run;
+
+
+/* 2.3 GROUP TARGETS + QUICK CHECK */
+proc summary data=work.P2_ACC(where=(IN_RUN = 1)) nway;
+    class GROUP_IDX;
+    var REVENUE_2027;
+    output out=work._P2G(drop=_TYPE_ rename=(_FREQ_=N_ACC)) sum=TOT_REV max=MAX_ACC_REV;
+run;
+
+proc summary data=work.S0_RS nway;
+    class GROUP_IDX;
+    output out=work._P2R(drop=_TYPE_ rename=(_FREQ_=N_RS));
+run;
+
+data work.P2_GROUP;
+    length PRE_REASON $200;
+    merge work._P2G(in=A) work._P2R work.S0_GROUP;
+    by GROUP_IDX;
+    if A;
+    N_RS = coalesce(N_RS, 0);
+    call missing(AVG_ACC, AVG_REV, ACC_LO, ACC_HI, REV_LO, REV_HI);
+    if N_RS > 0 then do;
+        AVG_ACC = N_ACC   / N_RS;
+        AVG_REV = TOT_REV / N_RS;
+        if &ACC_BAND_ON = 1 then do;
+            ACC_LO = floor((1 - &ACC_BAND_PCT / 100) * AVG_ACC);
+            ACC_HI = ceil ((1 + &ACC_BAND_PCT / 100) * AVG_ACC);
+        end;
+        if &REV_BAND_ON = 1 and TOT_REV > 0 then do;
+            REV_LO = (1 - &REV_BAND_PCT / 100) * AVG_REV;
+            REV_HI = (1 + &REV_BAND_PCT / 100) * AVG_REV;
+        end;
+    end;
+    PRE_REASON = "";
+    if N_RS = 0 then PRE_REASON = "No RS in this group";
+    else if &ALL_RS_USED_ON = 1 and N_ACC < N_RS then
+        PRE_REASON = "Fewer accounts than RS (ALL_RS_USED_ON = 1)";
+    else if not missing(REV_HI) and MAX_ACC_REV > REV_HI then
+        PRE_REASON = catx(" ", "Largest account", strip(put(MAX_ACC_REV, dollar20.)),
+                          "is above the revenue band max", strip(put(REV_HI, dollar20.)),
+                          "- raise REV_BAND_PCT or set REV_BAND_ON = 0");
+    format TOT_REV MAX_ACC_REV AVG_REV REV_LO REV_HI comma20. AVG_ACC 8.1;
+run;
+
+%let N_RUN = 0;
+data _null_;
+    set work.P2_GROUP end=LAST;
+    call symputx(cats('RUN_IDX', _N_), GROUP_IDX, 'G');
+    if not missing(PRE_REASON) then
+        put "WARNING: group " GROUP_IDX RS_GROUP "- " PRE_REASON;
+    if LAST then call symputx('N_RUN', _N_, 'G');
+run;
+
+data _null_;
+    if &N_RUN = 0 then do;
+        put "ERROR: no group to run - check RUN_GROUPS. Step 2 stopped.";
+        abort cancel;
+    end;
+run;
+
+title "STEP 2 - VERSION &VERSION - GROUP TARGETS";
+proc print data=work.P2_GROUP noobs label;
+    var GROUP_IDX RS_GROUP GROUP_DIRECTOR N_RS N_ACC TOT_REV AVG_ACC AVG_REV
+        ACC_LO ACC_HI REV_LO REV_HI MAX_ACC_REV PRE_REASON;
+    label N_ACC = "Accounts" TOT_REV = "2027 revenue"
+          AVG_ACC = "Avg accounts per RS" AVG_REV = "Avg revenue per RS"
+          ACC_LO = "Min accounts" ACC_HI = "Max accounts"
+          REV_LO = "Min revenue"  REV_HI = "Max revenue"
+          MAX_ACC_REV = "Largest account" PRE_REASON = "Quick check";
+run;
+title;
+
+
+/* 2.4 CONSTRAINT SUMMARY */
+data work.P2_SUMMARY;
+    length ON_TXT OFF_TXT $700 CONSTRAINT_SUMMARY $1000;
+    ON_TXT = catx("; ", "One RS per account, own group only",
+                  "Weights accounts " || strip(put(&W_ACC, best12.)) ||
+                  " / revenue " || strip(put(&W_REV, best12.)));
+
+    if &ACC_BAND_ON = 1 then ON_TXT = catx("; ", ON_TXT,
+        "Accounts within +/-" || strip(put(&ACC_BAND_PCT, best12.)) || "% of group avg");
+    else OFF_TXT = catx(", ", OFF_TXT, "Account band");
+
+    if &REV_BAND_ON = 1 then ON_TXT = catx("; ", ON_TXT,
+        "Revenue within +/-" || strip(put(&REV_BAND_PCT, best12.)) || "% of group avg");
+    else OFF_TXT = catx(", ", OFF_TXT, "Revenue band");
+
+    if &CSM_PEN_ON = 1 then ON_TXT = catx("; ", ON_TXT,
+        "CSM mix penalty " || strip(put(&CSM_PENALTY, best12.)) ||
+        " per CSM (CSM V&CSM_VERSION)");
+    else OFF_TXT = catx(", ", OFF_TXT, "CSM mix penalty");
+
+    if &ALL_RS_USED_ON = 1 then ON_TXT = catx("; ", ON_TXT, "All RS used");
+    else OFF_TXT = catx(", ", OFF_TXT, "All RS used");
+
+    ON_TXT = catx("; ", ON_TXT, "Groups: &RUN_GROUPS");
+
+    if missing(OFF_TXT) then OFF_TXT = "none";
+    CONSTRAINT_SUMMARY = "ON: " || strip(ON_TXT) || " | OFF: " || strip(OFF_TXT);
+    call symputx('CON_SUMMARY', CONSTRAINT_SUMMARY, 'G');
+    keep CONSTRAINT_SUMMARY;
+run;
+
+title "STEP 2 - VERSION &VERSION CONSTRAINT SUMMARY";
+proc print data=work.P2_SUMMARY noobs; run;
+title;
+
+
+
+
+/*==============================================================*/
+/* STEP 3 - OPTIMISATION (one model per group)                  */
+/*   prints FEASIBLE / INFEASIBLE ; INFEASIBLE -> run stops     */
+/*==============================================================*/
+
+options obs=max replace nosyntaxcheck;
+%let syscc=0;
+
+data _null_;
+    if not exist("WORK.P2_GROUP") or not exist("WORK.P2_ACC") then do;
+        put "ERROR: run Step 0, 1 and 2 first.";
+        abort cancel;
+    end;
+run;
+
+proc datasets lib=work nolist nowarn;
+    delete P3_SOL P3_STATUS P3_VERDICT P4_ACC_FULL P4_ACCOUNT P4_RS P4_KPI P4_KPI_T
+           P4_CHECK P4_SOL_DUPS;
+quit;
+
+%global SOLVE_STATUS MAX_VIOL VERDICT;
+
+
+%macro RUN_GROUP(g);
+    %local _PRE;
+    %let _PRE = ;
+    %let SOLVE_STATUS = NOT RUN;
+    %let MAX_VIOL     = .;
+
+    proc datasets lib=work nolist nowarn; delete _G_SOL _G_ACC _G_RS _G_STAT; quit;
+
+    data _null_;
+        set work.P2_GROUP(where=(GROUP_IDX = &g));
+        call symputx('_PRE', PRE_REASON);
+    run;
+
+    %if %length(%superq(_PRE)) = 0 %then %do;
+
+        data work._G_ACC;
+            set work.P2_ACC(where=(IN_RUN = 1 and GROUP_IDX = &g));
+            keep ACCOUNT_IDX REVENUE_2027 CSM_IDX;
+        run;
+
+        data work._G_RS;
+            set work.S0_RS(where=(GROUP_IDX = &g));
+            keep RS_IDX;
+        run;
+
+        proc optmodel printlevel=0;
+
+            set <num> ACCS;
+            set <num> RSS;
+            num REV  {ACCS};
+            num CSMI {ACCS};
+
+            read data work._G_ACC into ACCS=[ACCOUNT_IDX] REV=REVENUE_2027 CSMI=CSM_IDX;
+            read data work._G_RS  into RSS=[RS_IDX];
+
+            /* revenue in $m - better numerics ; bands are relative anyway */
+            num REVM {a in ACCS} = REV[a] / 1e6;
+
+            /* CSMs in this group + their accounts */
+            set CSMS = setof {a in ACCS: CSMI[a] > 0} CSMI[a];
+            set ACC_OF {c in CSMS} = {a in ACCS: CSMI[a] = c};
+
+            /* group averages and bands */
+            num NA     = card(ACCS);
+            num NR     = card(RSS);
+            num AVGA   = NA / NR;
+            num TOTREV = sum {a in ACCS} REVM[a];
+            num AVGR   = TOTREV / NR;
+            num INVR   = if AVGR > 0 then 1 / AVGR else 0;
+
+            num ACCBANDON = &ACC_BAND_ON;
+            num REVBANDON = if &REV_BAND_ON = 1 and AVGR > 0 then 1 else 0;
+            num ALLUSEDON = &ALL_RS_USED_ON;
+            num CSMPENON  = &CSM_PEN_ON;
+
+            num ACCLO = floor((1 - &ACC_BAND_PCT / 100) * AVGA);
+            num ACCHI = ceil ((1 + &ACC_BAND_PCT / 100) * AVGA);
+            num REVLO = (1 - &REV_BAND_PCT / 100) * AVGR;
+            num REVHI = (1 + &REV_BAND_PCT / 100) * AVGR;
+
+            var X   {ACCS, RSS} binary;     /* 1 = account a goes to RS r   */
+            var Y   {RSS, CSMS} binary;     /* 1 = RS r works with CSM c    */
+            var DAP {RSS} >= 0;             /* accounts above group average */
+            var DAM {RSS} >= 0;             /* accounts below group average */
+            var DRP {RSS} >= 0;             /* revenue above group average  */
+            var DRM {RSS} >= 0;             /* revenue below group average  */
+
+            impvar CNT  {r in RSS} = sum {a in ACCS} X[a,r];
+            impvar RREV {r in RSS} = sum {a in ACCS} REVM[a] * X[a,r];
+
+            /* GOAL - % gap from group average (accounts + revenue) + CSM mix */
+            min GOAL =
+                  (&W_ACC / AVGA)              * (sum {r in RSS} (DAP[r] + DAM[r]))
+                + (&W_REV * INVR)              * (sum {r in RSS} (DRP[r] + DRM[r]))
+                + (&CSM_PEN_ON * &CSM_PENALTY) * (sum {r in RSS, c in CSMS} Y[r,c]);
+
+            /* every account gets exactly one RS of its group */
+            con ONE_RS {a in ACCS}:
+                sum {r in RSS} X[a,r] = 1;
+
+            /* gap from the group average */
+            con DEV_ACC {r in RSS}: CNT[r]  - AVGA = DAP[r] - DAM[r];
+            con DEV_REV {r in RSS}: RREV[r] - AVGR = DRP[r] - DRM[r];
+
+            /* hard bands */
+            con ACC_LOW  {r in RSS: ACCBANDON = 1}: CNT[r]  >= ACCLO;
+            con ACC_HIGH {r in RSS: ACCBANDON = 1}: CNT[r]  <= ACCHI;
+            con REV_LOW  {r in RSS: REVBANDON = 1}: RREV[r] >= REVLO;
+            con REV_HIGH {r in RSS: REVBANDON = 1}: RREV[r] <= REVHI;
+
+            /* every RS used */
+            con ALL_USED {r in RSS: ALLUSEDON = 1}: CNT[r] >= 1;
+
+            /* CSM link - one row per RS x CSM */
+            con CSM_LINK {r in RSS, c in CSMS: CSMPENON = 1}:
+                sum {a in ACC_OF[c]} X[a,r] <= card(ACC_OF[c]) * Y[r,c];
+            for {r in RSS, c in CSMS: CSMPENON = 0} fix Y[r,c] = 0;
+
+            solve with milp / maxtime=&MAXTIME relobjgap=&GAP nthreads=&NTHREADS;
+
+            call symputx('SOLVE_STATUS', _SOLUTION_STATUS_);
+
+            num MAX_VIOL = max(0,
+                max {i in 1.._NCON_}
+                    max(_CON_[i].lb - _CON_[i].body, _CON_[i].body - _CON_[i].ub));
+            call symputx('MAX_VIOL', MAX_VIOL);
+
+            create data work._G_SOL
+                from [ACCOUNT_IDX RS_IDX] = {a in ACCS, r in RSS: X[a,r] > 0.5};
+        quit;
+
+    %end;
+    %else %let SOLVE_STATUS = PRE_CHECK_FAILED;
+
+    data work._G_STAT;
+        length GROUP_IDX 8 SOLVER_STATUS $30 PRE_REASON $200;
+        GROUP_IDX     = &g;
+        SOLVER_STATUS = "&SOLVE_STATUS";
+        MAX_VIOLATION = input("&MAX_VIOL", ?? best32.);
+        PRE_REASON    = symget('_PRE');
+    run;
+
+    proc append base=work.P3_STATUS data=work._G_STAT force; run;
+
+    %if %sysfunc(exist(work._G_SOL)) %then %do;
+        proc append base=work.P3_SOL data=work._G_SOL force; run;
+    %end;
+
+    %put NOTE: group &g finished - &SOLVE_STATUS;
+%mend RUN_GROUP;
+
+
+%macro RUN_ALL;
+    %do _i = 1 %to &N_RUN;
+        %RUN_GROUP(&&RUN_IDX&_i);
+    %end;
+%mend;
+%RUN_ALL;
+
+
+/* 3.1 VERDICT PER GROUP */
+data work.P3_VERDICT;
+    length VERDICT $12 REASON $200;
+    merge work.P3_STATUS(in=S) work.S0_GROUP(keep=GROUP_IDX RS_GROUP);
+    by GROUP_IDX;
+    if S;
+    _S      = upcase(SOLVER_STATUS);
+    VALID   = (not missing(MAX_VIOLATION) and MAX_VIOLATION <= 1e-6);
+    HAS_SOL = (_S =: "OPTIMAL" or index(_S, "_SOL") or index(_S, "LIM"))
+              and not index(_S, "INFEAS");
+    if VALID and HAS_SOL then VERDICT = "FEASIBLE";
+    else VERDICT = "INFEASIBLE";
+
+    if not missing(PRE_REASON)                        then REASON = PRE_REASON;
+    else if VERDICT = "INFEASIBLE" and index(_S, "INFEAS")
+                                                      then REASON = "No assignment meets the bands - loosen ACC_BAND_PCT / REV_BAND_PCT";
+    else if VERDICT = "INFEASIBLE"                    then REASON = "No valid solution within MAXTIME";
+    else if not (_S =: "OPTIMAL")                     then REASON = "Best found - stopped before gap";
+    else                                                   REASON = "Within gap";
+    drop _S VALID HAS_SOL PRE_REASON;
+run;
+
+data _null_;
+    set work.P3_VERDICT end=LAST;
+    N_BAD + (VERDICT ne "FEASIBLE");
+    if LAST then call symputx('VERDICT', ifc(N_BAD = 0, "FEASIBLE", "INFEASIBLE"), 'G');
+run;
+
+title "STEP 3 - VERSION &VERSION - &VERDICT";
+proc print data=work.P3_VERDICT noobs; run;
+title;
+
+data _null_;
+    if "&VERDICT" ne "FEASIBLE" then do;
+        put "ERROR: INFEASIBLE - run stopped. Change the control block and run from Step 2.";
+        abort cancel;
+    end;
+run;
+
+
+
+
+/*==============================================================*/
+/* STEP 4 - BUILD THIS VERSION + VALIDATE                       */
+/*==============================================================*/
+
+options obs=max replace nosyntaxcheck;
+%let syscc=0;
+
+
+/* 4.1 ACCOUNT TABLE */
+proc sort data=work.P3_SOL nodupkey dupout=work.P4_SOL_DUPS; by ACCOUNT_IDX; run;
+
+data work.P4_ACC_FULL;
+    length VERSION 8 SCENARIO_NAME $40 RECOMMENDED_RS $40;
+    retain VERSION SCENARIO_NAME SUP_ID SUP_Name RS_GROUP GROUP_DIRECTOR GROUP_RULE
+           IN_SCOPE_FLAG UNASSIGNED_REASON ORIGINAL_RS RECOMMENDED_RS RS_CHANGED_FLAG
+           CSM_FOR_MIX REVENUE_2027;
+    if 0 then set work.S0_RS(keep=RS_NAME GROUP_IDX rename=(GROUP_IDX=RS_GROUP_IDX));
+    if _N_ = 1 then do;
+        declare hash R(dataset:'work.S0_RS(rename=(GROUP_IDX=RS_GROUP_IDX))');
+        R.defineKey('RS_IDX'); R.defineData('RS_NAME', 'RS_GROUP_IDX'); R.defineDone();
+    end;
+    merge work.P2_ACC(in=A) work.P3_SOL(keep=ACCOUNT_IDX RS_IDX);
+    by ACCOUNT_IDX;
+    if A;
+
+    VERSION       = &VERSION;
+    SCENARIO_NAME = "&SCENARIO_NAME";
+
+    call missing(RS_NAME, RS_GROUP_IDX, RECOMMENDED_RS);
+    if not missing(RS_IDX) then do;
+        if R.find() = 0 then RECOMMENDED_RS = RS_NAME;
+    end;
+
+    if IN_SCOPE_FLAG = 1 and IN_RUN = 0 then UNASSIGNED_REASON = "Group not run in this version";
+
+    ASSIGNED_FLAG   = (not missing(RECOMMENDED_RS));
+    RS_CHANGED_FLAG = (ASSIGNED_FLAG = 1 and upcase(strip(ORIGINAL_RS)) ne upcase(strip(RECOMMENDED_RS)));
+    KEPT_FLAG       = (ASSIGNED_FLAG = 1 and RS_CHANGED_FLAG = 0);
+    GROUP_OK_FLAG   = (ASSIGNED_FLAG = 0 or RS_GROUP_IDX = GROUP_IDX);
+run;
+
+data work.P4_ACCOUNT;
+    set work.P4_ACC_FULL;
+    drop ACCOUNT_IDX CSM_IDX HAS_CSM IN_RUN RS_IDX RS_NAME RS_GROUP_IDX KEPT_FLAG GROUP_OK_FLAG;
+run;
+
+proc sort data=work.P4_ACCOUNT; by SUP_ID; run;
+
+
+/* 4.2 RS TABLE */
+proc summary data=work.P4_ACC_FULL(where=(ASSIGNED_FLAG = 1)) nway;
+    class RS_IDX;
+    var REVENUE_2027 KEPT_FLAG;
+    output out=work._RA(drop=_TYPE_ rename=(_FREQ_=ACCOUNTS))
+        sum(REVENUE_2027) = REVENUE
+        sum(KEPT_FLAG)    = ACCOUNTS_KEPT_FROM_ORIGINAL;
+run;
+
+proc sort data=work.P4_ACC_FULL(keep=RS_IDX CSM_FOR_MIX ASSIGNED_FLAG
+                                where=(ASSIGNED_FLAG = 1 and not missing(CSM_FOR_MIX)))
+          out=work._RC0(keep=RS_IDX CSM_FOR_MIX) nodupkey;
+    by RS_IDX CSM_FOR_MIX;
+run;
+
+proc summary data=work._RC0 nway;
+    class RS_IDX;
+    output out=work._RC(drop=_TYPE_ rename=(_FREQ_=CSM_COUNT));
+run;
+
+data work.P4_RS;
+    length VERSION 8 SCENARIO_NAME $40;
+    if 0 then set work.P2_GROUP(keep=GROUP_IDX AVG_ACC AVG_REV ACC_LO ACC_HI REV_LO REV_HI);
+    if _N_ = 1 then do;
+        declare hash P(dataset:'work.P2_GROUP');
+        P.defineKey('GROUP_IDX');
+        P.defineData('AVG_ACC', 'AVG_REV', 'ACC_LO', 'ACC_HI', 'REV_LO', 'REV_HI');
+        P.defineDone();
+    end;
+    merge work.S0_RS(in=L) work._RA work._RC;
+    by RS_IDX;
+    if L;
+    if P.find() ne 0 then delete;                    /* only groups in this run */
+
+    VERSION       = &VERSION;
+    SCENARIO_NAME = "&SCENARIO_NAME";
+
+    ACCOUNTS                    = coalesce(ACCOUNTS, 0);
+    REVENUE                     = coalesce(REVENUE, 0);
+    CSM_COUNT                   = coalesce(CSM_COUNT, 0);
+    ACCOUNTS_KEPT_FROM_ORIGINAL = coalesce(ACCOUNTS_KEPT_FROM_ORIGINAL, 0);
+    EMPTY_FLAG                  = (ACCOUNTS = 0);
+
+    GROUP_AVG_ACCOUNTS = AVG_ACC;
+    GROUP_AVG_REVENUE  = AVG_REV;
+    ACC_PCT_VS_AVG     = ifn(AVG_ACC > 0, ACCOUNTS / AVG_ACC - 1, .);
+    REV_PCT_VS_AVG     = ifn(AVG_REV > 0, REVENUE  / AVG_REV - 1, .);
+
+    if not missing(ACC_LO) then ACC_IN_BAND = (ACC_LO <= ACCOUNTS <= ACC_HI);
+    else ACC_IN_BAND = .;
+    if not missing(REV_LO) then REV_IN_BAND = (REV_LO - 1 <= REVENUE <= REV_HI + 1);
+    else REV_IN_BAND = .;
+
+    format REVENUE GROUP_AVG_REVENUE REV_LO REV_HI comma20.
+           GROUP_AVG_ACCOUNTS 8.1 ACC_PCT_VS_AVG REV_PCT_VS_AVG percent8.1;
+    drop RS_IDX AVG_ACC AVG_REV;
+run;
+
+proc sort data=work.P4_RS; by GROUP_IDX descending REVENUE RS_NAME; run;
+
+
+/* 4.3 KPI TABLE - one row per group + UNASSIGNED + ALL */
+data work._KA;
+    set work.P4_ACC_FULL;
+    TOTAL     = 1;
+    UNASG     = (ASSIGNED_FLAG = 0);
+    REV_ASG   = REVENUE_2027 * ASSIGNED_FLAG;
+    REV_UNASG = REVENUE_2027 * UNASG;
+    keep GROUP_IDX TOTAL IN_SCOPE_FLAG ASSIGNED_FLAG UNASG REVENUE_2027 REV_ASG REV_UNASG
+         RS_CHANGED_FLAG HAS_CSM;
+run;
+
+proc summary data=work._KA missing;
+    class GROUP_IDX;
+    var TOTAL IN_SCOPE_FLAG ASSIGNED_FLAG UNASG REVENUE_2027 REV_ASG REV_UNASG
+        RS_CHANGED_FLAG HAS_CSM;
+    output out=work._KAS(drop=_FREQ_)
+        sum = TOTAL_ACCOUNTS IN_SCOPE_ACCOUNTS ASSIGNED_ACCOUNTS UNASSIGNED_ACCOUNTS
+              REVENUE_TOTAL REVENUE_ASSIGNED REVENUE_UNASSIGNED
+              ACCOUNTS_RS_CHANGED ACCOUNTS_WITH_CSM;
+run;
+
+data work._KR;
+    set work.P4_RS;
+    ACC_ABS = abs(ACC_PCT_VS_AVG);
+    REV_ABS = abs(REV_PCT_VS_AVG);
+    ACC_OUT = (ACC_IN_BAND = 0);
+    REV_OUT = (REV_IN_BAND = 0);
+run;
+
+proc summary data=work._KR;
+    class GROUP_IDX;
+    var ACCOUNTS REVENUE ACC_ABS REV_ABS ACC_OUT REV_OUT EMPTY_FLAG CSM_COUNT;
+    output out=work._KRS(drop=_FREQ_)
+        n(ACCOUNTS)     = N_RS
+        sum(EMPTY_FLAG) = RS_WITH_NO_ACCOUNTS
+        min(ACCOUNTS)   = MIN_ACCTS_PER_RS
+        mean(ACCOUNTS)  = AVG_ACCTS_PER_RS
+        max(ACCOUNTS)   = MAX_ACCTS_PER_RS
+        min(REVENUE)    = MIN_REV_PER_RS
+        mean(REVENUE)   = AVG_REV_PER_RS
+        max(REVENUE)    = MAX_REV_PER_RS
+        max(ACC_ABS)    = MAX_ACC_GAP_PCT
+        max(REV_ABS)    = MAX_REV_GAP_PCT
+        sum(ACC_OUT)    = RS_OUTSIDE_ACC_BAND
+        sum(REV_OUT)    = RS_OUTSIDE_REV_BAND
+        mean(CSM_COUNT) = AVG_CSMS_PER_RS
+        max(CSM_COUNT)  = MAX_CSMS_PER_RS
+        sum(CSM_COUNT)  = RS_CSM_PAIRS;
+run;
+
+proc sort data=work._KAS; by _TYPE_ GROUP_IDX; run;
+proc sort data=work._KRS; by _TYPE_ GROUP_IDX; run;
+
+data work.P4_KPI;
+    length VERSION 8 SCENARIO_NAME $40 ROW_ORD 8 KPI_ROW $60 SOLVER_STATUS $30
+           CONSTRAINT_SUMMARY $1000;
+    if 0 then set work.S0_GROUP;
+    if _N_ = 1 then do;
+        declare hash G(dataset:'work.S0_GROUP');
+        G.defineKey('GROUP_IDX'); G.defineData('RS_GROUP', 'GROUP_DIRECTOR'); G.defineDone();
+        declare hash V(dataset:'work.P3_VERDICT(keep=GROUP_IDX SOLVER_STATUS)');
+        V.defineKey('GROUP_IDX'); V.defineData('SOLVER_STATUS'); V.defineDone();
+    end;
+    merge work._KAS(in=A) work._KRS;
+    by _TYPE_ GROUP_IDX;
+    if A;
+
+    VERSION       = &VERSION;
+    SCENARIO_NAME = "&SCENARIO_NAME";
+    call missing(RS_GROUP, GROUP_DIRECTOR, SOLVER_STATUS);
+
+    if _TYPE_ = 0 then do;
+        ROW_ORD = 99; KPI_ROW = "ALL"; SOLVER_STATUS = "ALL FEASIBLE";
+    end;
+    else if missing(GROUP_IDX) then do;
+        ROW_ORD = 98; KPI_ROW = "UNASSIGNED - Leslie team";
+    end;
+    else do;
+        ROW_ORD = GROUP_IDX;
+        if G.find() = 0 then KPI_ROW = catx(" - ", RS_GROUP, GROUP_DIRECTOR);
+        if V.find() ne 0 then SOLVER_STATUS = "NOT RUN";
+    end;
+
+    /* settings (blank = off) */
+    ACC_BAND_PCT_SET   = ifn(&ACC_BAND_ON = 1, &ACC_BAND_PCT, .);
+    REV_BAND_PCT_SET   = ifn(&REV_BAND_ON = 1, &REV_BAND_PCT, .);
+    CSM_PENALTY_SET    = ifn(&CSM_PEN_ON  = 1, &CSM_PENALTY,  .);
+    W_ACC_SET          = &W_ACC;
+    W_REV_SET          = &W_REV;
+    ALL_RS_USED_SET    = &ALL_RS_USED_ON;
+    CSM_VERSION_USED   = &CSM_VERSION;
+    CONSTRAINT_SUMMARY = symget('CON_SUMMARY');
+
+    format REVENUE_TOTAL REVENUE_ASSIGNED REVENUE_UNASSIGNED
+           MIN_REV_PER_RS AVG_REV_PER_RS MAX_REV_PER_RS comma20.
+           AVG_ACCTS_PER_RS AVG_CSMS_PER_RS 8.1
+           MAX_ACC_GAP_PCT MAX_REV_GAP_PCT percent8.1;
+
+    label
+        KPI_ROW             = "Group"
+        TOTAL_ACCOUNTS      = "Accounts - Total"
+        IN_SCOPE_ACCOUNTS   = "Accounts - In scope (has a group)"
+        ASSIGNED_ACCOUNTS   = "Accounts - With an RS"
+        UNASSIGNED_ACCOUNTS = "Accounts - Without an RS"
+        REVENUE_TOTAL       = "Revenue 2027 - Total"
+        REVENUE_ASSIGNED    = "Revenue 2027 - With an RS"
+        REVENUE_UNASSIGNED  = "Revenue 2027 - Without an RS"
+        ACCOUNTS_RS_CHANGED = "Accounts - RS different from 2026 RS"
+        ACCOUNTS_WITH_CSM   = "Accounts - With a CSM (for CSM mix)"
+        N_RS                = "RS - Number"
+        RS_WITH_NO_ACCOUNTS = "RS - With 0 accounts"
+        MIN_ACCTS_PER_RS    = "Per RS - Min accounts"
+        AVG_ACCTS_PER_RS    = "Per RS - Avg accounts"
+        MAX_ACCTS_PER_RS    = "Per RS - Max accounts"
+        MIN_REV_PER_RS      = "Per RS - Min revenue"
+        AVG_REV_PER_RS      = "Per RS - Avg revenue"
+        MAX_REV_PER_RS      = "Per RS - Max revenue"
+        MAX_ACC_GAP_PCT     = "Balance - Max account gap from avg (0.10 = 10%)"
+        MAX_REV_GAP_PCT     = "Balance - Max revenue gap from avg (0.10 = 10%)"
+        RS_OUTSIDE_ACC_BAND = "Rules - RS outside account band (must be 0)"
+        RS_OUTSIDE_REV_BAND = "Rules - RS outside revenue band (must be 0)"
+        AVG_CSMS_PER_RS     = "CSM mix - Avg CSMs per RS"
+        MAX_CSMS_PER_RS     = "CSM mix - Max CSMs per RS"
+        RS_CSM_PAIRS        = "CSM mix - RS-CSM pairs"
+        ACC_BAND_PCT_SET    = "Settings - Account band % (blank = off)"
+        REV_BAND_PCT_SET    = "Settings - Revenue band % (blank = off)"
+        CSM_PENALTY_SET     = "Settings - CSM penalty (blank = off)"
+        W_ACC_SET           = "Settings - Weight accounts"
+        W_REV_SET           = "Settings - Weight revenue"
+        ALL_RS_USED_SET     = "Settings - All RS used"
+        CSM_VERSION_USED    = "Settings - CSM optimisation version"
+        SOLVER_STATUS       = "Settings - Solver status"
+        CONSTRAINT_SUMMARY  = "Settings - Constraint summary";
+
+    drop _TYPE_ GROUP_IDX RS_GROUP GROUP_DIRECTOR;
+run;
+
+proc sort data=work.P4_KPI; by ROW_ORD; run;
+
+
+/* 4.4 VALIDATION */
+proc sql noprint;
+    select count(*) into :N_EXPECT    trimmed from work.P2_ACC      where IN_RUN = 1;
+    select count(*) into :N_GOT       trimmed from work.P4_ACC_FULL where IN_RUN = 1 and ASSIGNED_FLAG = 1;
+    select count(*) into :N_BAD_GROUP trimmed from work.P4_ACC_FULL where GROUP_OK_FLAG = 0;
+    select count(*) into :N_BAD_UNASG trimmed from work.P4_ACC_FULL where IN_RUN = 0 and ASSIGNED_FLAG = 1;
+    select coalesce(sum(ACCOUNTS), 0) into :N_RS_SUM trimmed from work.P4_RS;
+quit;
+
+data work.P4_CHECK;
+    length RESULT $8;
+    if 0 then set work.P4_SOL_DUPS nobs=NDUP;
+    set work.P4_KPI(where=(KPI_ROW = "ALL"));
+    ONE_RS_OK     = (&N_GOT = &N_EXPECT and NDUP = 0);
+    GROUP_OK      = (&N_BAD_GROUP = 0);
+    UNASSIGNED_OK = (&N_BAD_UNASG = 0);
+    ACC_BAND_OK   = (&ACC_BAND_ON = 0 or coalesce(RS_OUTSIDE_ACC_BAND, 0) = 0);
+    REV_BAND_OK   = (&REV_BAND_ON = 0 or coalesce(RS_OUTSIDE_REV_BAND, 0) = 0);
+    ALL_USED_OK   = (&ALL_RS_USED_ON = 0 or coalesce(RS_WITH_NO_ACCOUNTS, 0) = 0);
+    TOTALS_OK     = (&N_RS_SUM = ASSIGNED_ACCOUNTS);
+    if ONE_RS_OK and GROUP_OK and UNASSIGNED_OK and ACC_BAND_OK and REV_BAND_OK
+       and ALL_USED_OK and TOTALS_OK then RESULT = "PASSED";
+    else RESULT = "FAILED";
+    keep RESULT ONE_RS_OK GROUP_OK UNASSIGNED_OK ACC_BAND_OK REV_BAND_OK ALL_USED_OK TOTALS_OK;
+run;
+
+title "STEP 4 - VALIDATION (MUST BE PASSED)";
+proc print data=work.P4_CHECK noobs; run;
+
+
+/* 4.5 KPIs - one column per group */
+proc transpose data=work.P4_KPI out=work.P4_KPI_T(drop=_NAME_ rename=(_LABEL_=KPI)) prefix=G;
+    id ROW_ORD;
+    idlabel KPI_ROW;
+    var TOTAL_ACCOUNTS IN_SCOPE_ACCOUNTS ASSIGNED_ACCOUNTS UNASSIGNED_ACCOUNTS
+        REVENUE_TOTAL REVENUE_ASSIGNED REVENUE_UNASSIGNED
+        ACCOUNTS_RS_CHANGED ACCOUNTS_WITH_CSM
+        N_RS RS_WITH_NO_ACCOUNTS
+        MIN_ACCTS_PER_RS AVG_ACCTS_PER_RS MAX_ACCTS_PER_RS
+        MIN_REV_PER_RS AVG_REV_PER_RS MAX_REV_PER_RS
+        MAX_ACC_GAP_PCT MAX_REV_GAP_PCT
+        RS_OUTSIDE_ACC_BAND RS_OUTSIDE_REV_BAND
+        AVG_CSMS_PER_RS MAX_CSMS_PER_RS RS_CSM_PAIRS;
+run;
+
+title "STEP 4 - VERSION &VERSION - KPIs BY GROUP";
+title2 "%superq(CON_SUMMARY)";
+proc print data=work.P4_KPI_T noobs label;
+    var KPI G:;
+    format G: comma20.2;
+run;
+
+
+/* 4.6 RS TABLE */
+title "STEP 4 - VERSION &VERSION - RS";
+proc print data=work.P4_RS noobs;
+    by RS_GROUP notsorted;
+    var RS_NAME COUNTRY ACCOUNTS GROUP_AVG_ACCOUNTS ACC_PCT_VS_AVG ACC_IN_BAND
+        REVENUE GROUP_AVG_REVENUE REV_PCT_VS_AVG REV_IN_BAND
+        CSM_COUNT ACCOUNTS_KEPT_FROM_ORIGINAL;
+    sum ACCOUNTS REVENUE;
+run;
+title;
+
+
+
+
+/*==============================================================*/
+/* STEP 5 - APPEND / REPLACE + SAVE                             */
+/*   version already saved -> replaced ; new -> appended        */
+/*==============================================================*/
+
+options obs=max replace nosyntaxcheck;
+%let syscc=0;
+
+data _null_;
+    if not exist("WORK.P4_CHECK") then do;
+        put "ERROR: run Step 4 first - Step 5 stopped.";
+        abort cancel;
+    end;
+run;
+
+data _null_;
+    set work.P4_CHECK;
+    if RESULT ne "PASSED" then do;
+        put "ERROR: Step 4 validation " RESULT "- Step 5 stopped.";
+        abort cancel;
+    end;
+    put "NOTE: validation PASSED - saving version &VERSION..";
+run;
+
+/* 5.1 load saved masters from disk if not in memory */
+%load_master(OPT_RS_ACCOUNT_VERSIONS_&TABLE_SUFFIX);
+%load_master(OPT_RS_VERSIONS_&TABLE_SUFFIX);
+%load_master(OPT_RS_KPI_SUMMARY_&TABLE_SUFFIX);
+
+/* 5.2 seed - saved copy if it exists, else empty */
+%macro seed(master, work_tbl, empty_src);
+    %if %sysfunc(exist(GCS.&master)) %then %do;
+        data &work_tbl; set GCS.&master; run;
+    %end;
+    %else %do;
+        data &work_tbl; set &empty_src(obs=0); run;
+    %end;
+%mend;
+
+%seed(OPT_RS_ACCOUNT_VERSIONS_&TABLE_SUFFIX, work.M_ACCOUNT, work.P4_ACCOUNT);
+%seed(OPT_RS_VERSIONS_&TABLE_SUFFIX,         work.M_RS,      work.P4_RS);
+%seed(OPT_RS_KPI_SUMMARY_&TABLE_SUFFIX,      work.M_KPI,     work.P4_KPI);
+
+proc sql noprint;
+    select count(*) into :_THIS_SAVED trimmed from work.M_KPI where VERSION = &VERSION;
+quit;
+
+data _null_;
+    if &_THIS_SAVED > 0 then
+         put "NOTE: version &VERSION is already saved - it will be REPLACED (other versions kept).";
+    else put "NOTE: version &VERSION is new - it will be APPENDED (other versions kept).";
+run;
+
+proc summary data=work.M_ACCOUNT(where=(VERSION ne &VERSION)) nway;
+    class VERSION;
+    output out=work._KEEP_BEFORE(drop=_TYPE_ rename=(_FREQ_=ROWS_BEFORE));
+run;
+
+/* 5.3 drop this version only + append it */
+data work.M_ACCOUNT; set work.M_ACCOUNT(where=(VERSION ne &VERSION)) work.P4_ACCOUNT; run;
+data work.M_RS;      set work.M_RS(where=(VERSION ne &VERSION))      work.P4_RS;      run;
+data work.M_KPI;     set work.M_KPI(where=(VERSION ne &VERSION))     work.P4_KPI;     run;
+
+proc sort data=work.M_ACCOUNT; by VERSION SUP_ID;  run;
+proc sort data=work.M_RS;      by VERSION RS_NAME; run;
+proc sort data=work.M_KPI;     by VERSION ROW_ORD; run;
+
+/* 5.4 duplicate key check */
+proc sort data=work.M_ACCOUNT out=work._D1 nodupkey dupout=work.DUP_ACC; by VERSION SUP_ID;  run;
+proc sort data=work.M_RS      out=work._D2 nodupkey dupout=work.DUP_RS;  by VERSION RS_NAME; run;
+proc sort data=work.M_KPI     out=work._D3 nodupkey dupout=work.DUP_KPI; by VERSION KPI_ROW; run;
+
+data _null_;
+    if 0 then set work.DUP_ACC nobs=NA;
+    if 0 then set work.DUP_RS  nobs=NR;
+    if 0 then set work.DUP_KPI nobs=NK;
+    if NA + NR + NK > 0 then do;
+        put "ERROR: duplicate keys - accounts " NA ", RS " NR ", KPIs " NK ". Step 5 stopped.";
+        abort cancel;
+    end;
+    else put "NOTE: no duplicate keys.";
+    stop;
+run;
+
+/* 5.5 safety - every other saved version still there, same rows */
+proc summary data=work.M_ACCOUNT(where=(VERSION ne &VERSION)) nway;
+    class VERSION;
+    output out=work._KEEP_AFTER(drop=_TYPE_ rename=(_FREQ_=ROWS_AFTER));
+run;
+
+data _null_;
+    merge work._KEEP_BEFORE work._KEEP_AFTER end=LAST;
+    by VERSION;
+    N_BAD + (coalesce(ROWS_BEFORE, 0) ne coalesce(ROWS_AFTER, 0));
+    N_KEPT + 1;
+    if LAST then do;
+        if N_BAD > 0 then do;
+            put "ERROR: " N_BAD "other saved versions changed - Step 5 stopped, nothing saved.";
+            abort cancel;
+        end;
+        else put "NOTE: " N_KEPT "other saved versions kept unchanged.";
+    end;
+run;
+
+/* 5.6 drop, promote, save */
+%macro promote_save(src, tbl);
+    proc casutil;
+        droptable casdata="&tbl" incaslib="&SRC_LIB" quiet;
+        droptable casdata="&tbl" incaslib="&SRC_LIB" quiet;
+        load data=&src outcaslib="&SRC_LIB" casout="&tbl" promote;
+        save casdata="&tbl" incaslib="&SRC_LIB" outcaslib="&SRC_LIB"
+             casout="&tbl..sashdat" replace;
+    quit;
+%mend;
+
+%promote_save(work.M_ACCOUNT, OPT_RS_ACCOUNT_VERSIONS_&TABLE_SUFFIX);
+%promote_save(work.M_RS,      OPT_RS_VERSIONS_&TABLE_SUFFIX);
+%promote_save(work.M_KPI,     OPT_RS_KPI_SUMMARY_&TABLE_SUFFIX);
+
+title "STEP 5 - SAVED VERSIONS (&TABLE_SUFFIX)";
+proc print data=work.M_KPI(where=(KPI_ROW = "ALL")) noobs label;
+    var VERSION SCENARIO_NAME ASSIGNED_ACCOUNTS N_RS MAX_ACC_GAP_PCT MAX_REV_GAP_PCT
+        AVG_CSMS_PER_RS SOLVER_STATUS CONSTRAINT_SUMMARY;
+run;
+title;
+
+
+
+
+/*==============================================================*/
+/* STEP 6 - ALL SAVED VERSIONS SIDE BY SIDE                     */
+/*   can be run on its own (after Step 0) at any time           */
+/*==============================================================*/
+
+options obs=max replace nosyntaxcheck;
+%let syscc=0;
+
+%load_master(OPT_RS_KPI_SUMMARY_&TABLE_SUFFIX);
+
+data _null_;
+    if not exist("GCS.OPT_RS_KPI_SUMMARY_&TABLE_SUFFIX") then do;
+        put "ERROR: GCS.OPT_RS_KPI_SUMMARY_&TABLE_SUFFIX not found - run Step 5 first.";
+        abort cancel;
+    end;
+run;
+
+proc sort data=GCS.OPT_RS_KPI_SUMMARY_&TABLE_SUFFIX out=work._P6K; by VERSION ROW_ORD; run;
+
+/* 6.1 ALL row - one column per version */
+proc transpose data=work._P6K(where=(KPI_ROW = "ALL"))
+               out=work.P6_ALL(drop=_NAME_ rename=(_LABEL_=KPI)) prefix=V;
+    id VERSION;
+    var ASSIGNED_ACCOUNTS UNASSIGNED_ACCOUNTS REVENUE_ASSIGNED REVENUE_UNASSIGNED
+        ACCOUNTS_RS_CHANGED N_RS RS_WITH_NO_ACCOUNTS
+        MIN_ACCTS_PER_RS MAX_ACCTS_PER_RS MIN_REV_PER_RS MAX_REV_PER_RS
+        MAX_ACC_GAP_PCT MAX_REV_GAP_PCT RS_OUTSIDE_ACC_BAND RS_OUTSIDE_REV_BAND
+        AVG_CSMS_PER_RS MAX_CSMS_PER_RS RS_CSM_PAIRS
+        ACC_BAND_PCT_SET REV_BAND_PCT_SET CSM_PENALTY_SET W_ACC_SET W_REV_SET;
+run;
+
+title "STEP 6 - ALL GROUPS - VERSIONS SIDE BY SIDE (&TABLE_SUFFIX)";
+proc print data=work.P6_ALL noobs label;
+    var KPI V:;
+    format V: comma20.2;
+run;
+
+/* 6.2 per group, per version */
+proc sort data=work._P6K(where=(KPI_ROW ne "ALL")) out=work._P6G; by ROW_ORD VERSION; run;
+
+title "STEP 6 - BY GROUP AND VERSION";
+proc print data=work._P6G noobs label;
+    by KPI_ROW notsorted;
+    var VERSION SCENARIO_NAME ASSIGNED_ACCOUNTS N_RS
+        MIN_ACCTS_PER_RS MAX_ACCTS_PER_RS MIN_REV_PER_RS MAX_REV_PER_RS
+        MAX_ACC_GAP_PCT MAX_REV_GAP_PCT AVG_CSMS_PER_RS SOLVER_STATUS;
+run;
+
+title "STEP 6 - SETTINGS PER VERSION";
+proc print data=work._P6K(where=(KPI_ROW = "ALL")) noobs label;
+    var VERSION SCENARIO_NAME CONSTRAINT_SUMMARY;
+run;
+title;
